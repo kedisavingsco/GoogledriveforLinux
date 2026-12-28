@@ -1,0 +1,1382 @@
+use adw::prelude::*;
+use gtk4 as gtk;
+use gtk4::glib;
+use libadwaita as adw;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::auth::AuthManager;
+use crate::config::{AppConfig, ConflictPolicy, SyncProfile, TransferMode};
+use crate::drive::{DriveBackend, DriveFile, GoogleDriveClient};
+use crate::logging::{AppLogger, LogEntry, LogLevel};
+use crate::state::{ItemStatus, StateStore, TransferDirection};
+use crate::transfer::{EngineSettings, TransferEngine};
+use crate::tray::{spawn_tray, TrayCommand};
+
+pub const APP_ID: &str = "com.mintdrive.app";
+
+struct SharedApp {
+    rt: tokio::runtime::Runtime,
+    config: Arc<Mutex<AppConfig>>,
+    auth: AuthManager,
+    engine: TransferEngine<GoogleDriveClient>,
+    store: StateStore,
+    logger: AppLogger,
+}
+
+#[derive(Clone)]
+struct BrowserState {
+    /// Stack of (folder_id, display_name)
+    path_stack: Vec<(String, String)>,
+    current_files: Vec<DriveFile>,
+    selected_ids: Vec<String>,
+}
+
+impl Default for BrowserState {
+    fn default() -> Self {
+        Self {
+            path_stack: vec![("root".to_string(), "My Drive".to_string())],
+            current_files: Vec::new(),
+            selected_ids: Vec::new(),
+        }
+    }
+}
+
+impl BrowserState {
+    fn current_folder_id(&self) -> String {
+        self.path_stack
+            .last()
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| "root".to_string())
+    }
+
+    fn current_folder_name(&self) -> String {
+        self.path_stack
+            .last()
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "My Drive".to_string())
+    }
+
+    fn breadcrumb(&self) -> String {
+        self.path_stack
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+}
+
+pub fn run_app() -> glib::ExitCode {
+    let app = adw::Application::builder().application_id(APP_ID).build();
+
+    app.connect_activate(|app| {
+        if let Some(win) = app.active_window() {
+            win.present();
+            return;
+        }
+        build_ui(app);
+    });
+
+    app.run()
+}
+
+fn build_ui(app: &adw::Application) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to start tokio runtime");
+
+    let logs_dir = AppConfig::logs_dir().unwrap_or_else(|_| PathBuf::from("/tmp/mintdrive-logs"));
+    let logger = AppLogger::new(logs_dir).expect("Failed to initialize logger");
+    logger.info("App", "Starting MintDrive (Rust + GTK4 for Linux Mint)");
+
+    let config = AppConfig::load().unwrap_or_default();
+    let db_path = AppConfig::state_db_path().unwrap_or_else(|_| PathBuf::from("/tmp/mintdrive.db"));
+    let store = StateStore::open(&db_path).expect("Failed to open SQLite state store");
+
+    // Crash recovery: reset any interrupted in-flight transfers to Paused so they can resume safely
+    if let Ok(recovered) = store.recover_interrupted_items() {
+        if recovered > 0 {
+            logger.warn(
+                "Recovery",
+                format!(
+                    "Recovered {recovered} interrupted transfer(s) from previous session — click 'Resume Pending' to verify integrity and continue."
+                ),
+            );
+        }
+    }
+
+    let auth = AuthManager::new(logger.clone()).expect("Failed to init AuthManager");
+    let initial_account = rt
+        .block_on(auth.initialize(config.oauth_client_path.as_deref()))
+        .ok()
+        .flatten();
+
+    let drive_client = Arc::new(GoogleDriveClient::new(auth.clone()).expect("Failed to init Drive client"));
+    let engine_settings = EngineSettings {
+        chunk_size_bytes: config.chunk_size_bytes,
+        max_retries: config.max_retries,
+        retry_base_delay_ms: 800,
+        conflict_policy: config.conflict_policy,
+    };
+    let engine = TransferEngine::new(drive_client, store.clone(), logger.clone(), engine_settings);
+    engine.set_master_connected(config.master_connected);
+
+    let initial_connected = config.master_connected;
+    let shared = Arc::new(SharedApp {
+        rt,
+        config: Arc::new(Mutex::new(config)),
+        auth,
+        engine,
+        store,
+        logger: logger.clone(),
+    });
+
+    // Spawn Cinnamon-compatible system tray
+    let tray = spawn_tray(initial_connected, logger.clone());
+    let tray_connected_flag = Arc::clone(&tray.connected);
+    let tray_paused_flag = Arc::clone(&tray.paused);
+
+    // Main window
+    let toast_overlay = adw::ToastOverlay::new();
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("MintDrive — Google Drive Sync")
+        .default_width(1040)
+        .default_height(720)
+        .content(&toast_overlay)
+        .build();
+
+    // Background mode close handler: hide to tray if background_mode is enabled
+    {
+        let shared = Arc::clone(&shared);
+        window.connect_close_request(move |win| {
+            let bg = shared.config.lock().unwrap().background_mode;
+            if bg {
+                shared
+                    .logger
+                    .info("App", "Window hidden to background system tray.");
+                win.set_visible(false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+    }
+
+    // ViewStack + HeaderBar
+    let view_stack = adw::ViewStack::new();
+    let view_switcher = adw::ViewSwitcher::builder()
+        .stack(&view_stack)
+        .policy(adw::ViewSwitcherPolicy::Wide)
+        .build();
+
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&view_switcher));
+
+    // Left header: Account / Sign in with Google button
+    let auth_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let sign_in_btn = gtk::Button::with_label("Sign in with Google");
+    sign_in_btn.add_css_class("suggested-action");
+    let account_label = gtk::Label::new(None);
+    account_label.add_css_class("caption");
+    let sign_out_btn = gtk::Button::with_label("Sign Out");
+    sign_out_btn.add_css_class("flat");
+    sign_out_btn.set_visible(false);
+
+    if let Some(ref acct) = initial_account {
+        sign_in_btn.set_visible(false);
+        account_label.set_text(&acct.account_email);
+        sign_out_btn.set_visible(true);
+    }
+
+    auth_box.append(&sign_in_btn);
+    auth_box.append(&account_label);
+    auth_box.append(&sign_out_btn);
+    header.pack_start(&auth_box);
+
+    // Right header: Master Connect / Disconnect Switch
+    let master_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let master_label = gtk::Label::new(Some(if initial_connected {
+        "Connected"
+    } else {
+        "Offline"
+    }));
+    let master_switch = gtk::Switch::new();
+    master_switch.set_active(initial_connected);
+    master_switch.set_valign(gtk::Align::Center);
+    master_switch.set_tooltip_text(Some(
+        "Master Switch: turn OFF to completely disconnect syncing and stop all network activity",
+    ));
+    master_box.append(&master_label);
+    master_box.append(&master_switch);
+    header.pack_end(&master_box);
+
+    // Master switch handler
+    {
+        let shared = Arc::clone(&shared);
+        let master_label = master_label.clone();
+        let tray_connected_flag = Arc::clone(&tray_connected_flag);
+        master_switch.connect_state_set(move |_, state| {
+            shared.engine.set_master_connected(state);
+            tray_connected_flag.store(state, Ordering::SeqCst);
+            master_label.set_text(if state { "Connected" } else { "Offline" });
+            if let Ok(mut cfg) = shared.config.lock() {
+                cfg.master_connected = state;
+                let _ = cfg.save();
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    // Browser state shared between Transfers & Drive Browser tabs
+    let browser_state = Rc::new(RefCell::new(BrowserState::default()));
+
+    // =========================================================================
+    // TAB 1: TRANSFERS (Real-Time Dashboard)
+    // =========================================================================
+    let transfers_page = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    transfers_page.set_margin_top(16);
+    transfers_page.set_margin_bottom(16);
+    transfers_page.set_margin_start(16);
+    transfers_page.set_margin_end(16);
+
+    // Quick action bar
+    let action_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let btn_upload_folder = gtk::Button::with_label("Upload Folder (Recursive)");
+    btn_upload_folder.add_css_class("suggested-action");
+    let btn_upload_files = gtk::Button::with_label("Upload Selected Files");
+    let btn_download_folder = gtk::Button::with_label("Download Current Drive Folder");
+    let btn_pause_resume = gtk::Button::with_label("Pause");
+    let btn_resume_pending = gtk::Button::with_label("Resume Pending (Verify MD5)");
+    action_bar.append(&btn_upload_folder);
+    action_bar.append(&btn_upload_files);
+    action_bar.append(&btn_download_folder);
+    action_bar.append(&btn_pause_resume);
+    action_bar.append(&btn_resume_pending);
+    transfers_page.append(&action_bar);
+
+    // Live Progress Card
+    let status_frame = gtk::Frame::new(Some("Real-Time Transfer State"));
+    let status_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    status_box.set_margin_top(12);
+    status_box.set_margin_bottom(12);
+    status_box.set_margin_start(12);
+    status_box.set_margin_end(12);
+
+    let active_file_label = gtk::Label::new(Some("Idle — ready for transfers"));
+    active_file_label.set_halign(gtk::Align::Start);
+    active_file_label.add_css_class("heading");
+
+    let overall_progress = gtk::ProgressBar::new();
+    overall_progress.set_show_text(true);
+    overall_progress.set_text(Some("0%"));
+
+    let stats_label = gtk::Label::new(Some("Speed: 0 B/s  |  ETA: --  |  Completed: 0  |  Skipped: 0  |  Failed: 0"));
+    stats_label.set_halign(gtk::Align::Start);
+    stats_label.add_css_class("caption");
+
+    status_box.append(&active_file_label);
+    status_box.append(&overall_progress);
+    status_box.append(&stats_label);
+    status_frame.set_child(Some(&status_box));
+    transfers_page.append(&status_frame);
+
+    // Queue & Recent Transfers List
+    let queue_header = gtk::Label::new(Some("Recent & Active File Transfers (SQLite Persisted)"));
+    queue_header.set_halign(gtk::Align::Start);
+    queue_header.add_css_class("title-4");
+    transfers_page.append(&queue_header);
+
+    let items_list = gtk::ListBox::new();
+    items_list.add_css_class("boxed-list");
+    items_list.set_selection_mode(gtk::SelectionMode::None);
+    let items_scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&items_list)
+        .build();
+    transfers_page.append(&items_scroll);
+
+    // =========================================================================
+    // TAB 2: DRIVE BROWSER
+    // =========================================================================
+    let browser_page = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    browser_page.set_margin_top(16);
+    browser_page.set_margin_bottom(16);
+    browser_page.set_margin_start(16);
+    browser_page.set_margin_end(16);
+
+    let browser_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let btn_up = gtk::Button::with_label("↑ Up");
+    let btn_refresh = gtk::Button::with_label("Refresh");
+    let breadcrumb_label = gtk::Label::new(Some("My Drive"));
+    breadcrumb_label.set_hexpand(true);
+    breadcrumb_label.set_halign(gtk::Align::Start);
+    breadcrumb_label.add_css_class("heading");
+    let btn_dl_selected = gtk::Button::with_label("Download Selected Files");
+    let btn_dl_this_folder = gtk::Button::with_label("Download This Folder (Recursive)");
+    btn_dl_this_folder.add_css_class("suggested-action");
+
+    browser_toolbar.append(&btn_up);
+    browser_toolbar.append(&btn_refresh);
+    browser_toolbar.append(&breadcrumb_label);
+    browser_toolbar.append(&btn_dl_selected);
+    browser_toolbar.append(&btn_dl_this_folder);
+    browser_page.append(&browser_toolbar);
+
+    let drive_list = gtk::ListBox::new();
+    drive_list.add_css_class("boxed-list");
+    drive_list.set_selection_mode(gtk::SelectionMode::None);
+    let drive_scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&drive_list)
+        .build();
+    browser_page.append(&drive_scroll);
+
+    // =========================================================================
+    // TAB 3: SYNC PROFILES
+    // =========================================================================
+    let sync_page = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    sync_page.set_margin_top(16);
+    sync_page.set_margin_bottom(16);
+    sync_page.set_margin_start(16);
+    sync_page.set_margin_end(16);
+
+    let sync_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let mode_dropdown = gtk::DropDown::from_strings(&[
+        "Sync: Bidirectional",
+        "Sync: Local → Drive",
+        "Sync: Drive → Local",
+        "Upload Folder (Recursive)",
+        "Download Folder (Recursive)",
+    ]);
+    let btn_add_profile = gtk::Button::with_label("+ Add Sync Pair (Local ↔ Current Drive Folder)");
+    btn_add_profile.add_css_class("suggested-action");
+    let btn_run_all_sync = gtk::Button::with_label("Sync All Enabled Now");
+    sync_bar.append(&mode_dropdown);
+    sync_bar.append(&btn_add_profile);
+    sync_bar.append(&btn_run_all_sync);
+    sync_page.append(&sync_bar);
+
+    let profiles_list = gtk::ListBox::new();
+    profiles_list.add_css_class("boxed-list");
+    profiles_list.set_selection_mode(gtk::SelectionMode::None);
+    let profiles_scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&profiles_list)
+        .build();
+    sync_page.append(&profiles_scroll);
+
+    // =========================================================================
+    // TAB 4: DETAILED LOGS
+    // =========================================================================
+    let logs_page = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    logs_page.set_margin_top(16);
+    logs_page.set_margin_bottom(16);
+    logs_page.set_margin_start(16);
+    logs_page.set_margin_end(16);
+
+    let log_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let log_filter = gtk::DropDown::from_strings(&["ALL", "TRANSFER", "INFO", "WARN", "ERROR"]);
+    let btn_open_logs = gtk::Button::with_label("Open Log Folder");
+    let btn_clear_logs = gtk::Button::with_label("Clear View");
+    let log_path_label = gtk::Label::new(Some(&format!(
+        "Log file: {}",
+        shared.logger.current_log_file().display()
+    )));
+    log_path_label.set_hexpand(true);
+    log_path_label.set_halign(gtk::Align::End);
+    log_path_label.add_css_class("caption");
+
+    log_toolbar.append(&log_filter);
+    log_toolbar.append(&btn_open_logs);
+    log_toolbar.append(&btn_clear_logs);
+    log_toolbar.append(&log_path_label);
+    logs_page.append(&log_toolbar);
+
+    let log_view = gtk::TextView::new();
+    log_view.set_editable(false);
+    log_view.set_monospace(true);
+    log_view.set_wrap_mode(gtk::WrapMode::WordChar);
+    let log_buffer = log_view.buffer();
+    let log_scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&log_view)
+        .build();
+    logs_page.append(&log_scroll);
+
+    // Pre-populate existing in-memory log entries
+    for entry in shared.logger.recent_entries() {
+        append_log_line(&log_buffer, &entry);
+    }
+
+    {
+        let log_dir = shared.logger.log_dir().to_path_buf();
+        btn_open_logs.connect_clicked(move |_| {
+            let _ = open::that(&log_dir);
+        });
+    }
+    {
+        let log_buffer = log_buffer.clone();
+        btn_clear_logs.connect_clicked(move |_| {
+            log_buffer.set_text("");
+        });
+    }
+
+    // =========================================================================
+    // TAB 5: SETTINGS
+    // =========================================================================
+    let settings_page = adw::PreferencesPage::new();
+
+    // Background & Behavior group
+    let bg_group = adw::PreferencesGroup::builder()
+        .title("Background &amp; Linux Mint Integration")
+        .description("Runs natively on Cinnamon with zero inbound UFW firewall rules required.")
+        .build();
+
+    let bg_switch_row = adw::SwitchRow::builder()
+        .title("Run in Background (System Tray)")
+        .subtitle("Keep MintDrive running in the Cinnamon panel when the window is closed")
+        .active(shared.config.lock().unwrap().background_mode)
+        .build();
+    {
+        let shared = Arc::clone(&shared);
+        bg_switch_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            if let Ok(mut cfg) = shared.config.lock() {
+                cfg.background_mode = active;
+                let _ = cfg.save();
+            }
+            shared.logger.info(
+                "Settings",
+                format!("Background tray mode set to {}", if active { "ON" } else { "OFF" }),
+            );
+        });
+    }
+    bg_group.add(&bg_switch_row);
+
+    // Conflict Policy row
+    let conflict_row = adw::ComboRow::builder()
+        .title("Conflict Resolution Policy")
+        .subtitle("Used during Bidirectional Sync when both local and Drive files changed")
+        .model(&gtk::StringList::new(&[
+            "Overwrite if MD5 differs (newest wins)",
+            "Keep newest modified timestamp",
+            "Keep both (save conflict copy)",
+        ]))
+        .build();
+    {
+        let idx = match shared.config.lock().unwrap().conflict_policy {
+            ConflictPolicy::OverwriteIfHashDiffers => 0,
+            ConflictPolicy::KeepNewest => 1,
+            ConflictPolicy::KeepBoth => 2,
+        };
+        conflict_row.set_selected(idx);
+        let shared = Arc::clone(&shared);
+        conflict_row.connect_selected_notify(move |row| {
+            let policy = match row.selected() {
+                1 => ConflictPolicy::KeepNewest,
+                2 => ConflictPolicy::KeepBoth,
+                _ => ConflictPolicy::OverwriteIfHashDiffers,
+            };
+            if let Ok(mut cfg) = shared.config.lock() {
+                cfg.conflict_policy = policy;
+                let _ = cfg.save();
+                shared.engine.update_settings(EngineSettings {
+                    chunk_size_bytes: cfg.chunk_size_bytes,
+                    max_retries: cfg.max_retries,
+                    retry_base_delay_ms: 800,
+                    conflict_policy: cfg.conflict_policy,
+                });
+            }
+        });
+    }
+    bg_group.add(&conflict_row);
+    settings_page.add(&bg_group);
+
+    // Google OAuth Client Credentials group
+    let oauth_group = adw::PreferencesGroup::builder()
+        .title("Google Drive OAuth Setup (Vivaldi / Default Browser)")
+        .description("Import your Google Cloud Desktop OAuth client_secret.json once. Login opens Vivaldi on 127.0.0.1 (UFW &amp; AdGuard-cli safe) and saves your token permanently in Linux Mint's keyring.")
+        .build();
+
+    let has_creds = shared.rt.block_on(shared.auth.has_client_credentials());
+    let oauth_status_row = adw::ActionRow::builder()
+        .title("OAuth Client Configuration")
+        .subtitle(if has_creds {
+            "Configured (~/.config/mintdrive/client_secret.json)"
+        } else {
+            "Not configured — click Import to select your client_secret.json"
+        })
+        .build();
+    let btn_import_oauth = gtk::Button::with_label("Import client_secret.json...");
+    btn_import_oauth.set_valign(gtk::Align::Center);
+    oauth_status_row.add_suffix(&btn_import_oauth);
+    oauth_group.add(&oauth_status_row);
+    settings_page.add(&oauth_group);
+
+    // Assemble tabs into ViewStack
+    view_stack.add_titled_with_icon(&transfers_page, Some("transfers"), "Transfers", "folder-download-symbolic");
+    view_stack.add_titled_with_icon(&browser_page, Some("browser"), "Drive Browser", "folder-remote-symbolic");
+    view_stack.add_titled_with_icon(&sync_page, Some("sync"), "Sync Profiles", "emblem-synchronizing-symbolic");
+    view_stack.add_titled_with_icon(&logs_page, Some("logs"), "Detailed Logs", "utilities-terminal-symbolic");
+    view_stack.add_titled_with_icon(&settings_page, Some("settings"), "Settings", "emblem-system-symbolic");
+
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header);
+    toolbar_view.set_content(Some(&view_stack));
+    toast_overlay.set_child(Some(&toolbar_view));
+
+    // Note: GTK4 widgets are !Send, so we send typed UiEvent values over a channel
+    // drained on the GTK main loop every 150ms. This keeps Rust + GTK4 100% thread-safe!
+    #[derive(Debug)]
+    enum UiEvent {
+        Toast(String),
+        SignedIn(String),
+        SignedOut,
+        DriveFolderLoaded { files: Vec<DriveFile> },
+        OAuthImported(String),
+    }
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<UiEvent>();
+
+    // Helper closure to trigger Drive folder load
+    let trigger_drive_load = {
+        let shared = Arc::clone(&shared);
+        let ev_tx = ev_tx.clone();
+        move |folder_id: String| {
+            if !shared.engine.is_master_connected() {
+                let _ = ev_tx.send(UiEvent::Toast("Offline — enable Connect switch to browse Drive".into()));
+                return;
+            }
+            let shared_bg = Arc::clone(&shared);
+            let ev_tx = ev_tx.clone();
+            shared.rt.spawn(async move {
+                match shared_bg.engine.backend().list_children(&folder_id).await {
+                    Ok(files) => {
+                        let _ = ev_tx.send(UiEvent::DriveFolderLoaded { files });
+                    }
+                    Err(e) => {
+                        shared_bg.logger.error("Drive", format!("Failed to list folder: {e}"));
+                        let _ = ev_tx.send(UiEvent::Toast(format!("Drive error: {e}")));
+                    }
+                }
+            });
+        }
+    };
+
+    // Helper to rebuild Sync Profiles ListBox
+    let rebuild_profiles_ui = {
+        let shared = Arc::clone(&shared);
+        let profiles_list = profiles_list.clone();
+        let ev_tx = ev_tx.clone();
+        Rc::new(move || {
+            while let Some(child) = profiles_list.first_child() {
+                profiles_list.remove(&child);
+            }
+            let profiles = shared.config.lock().unwrap().sync_profiles.clone();
+            if profiles.is_empty() {
+                let empty = adw::ActionRow::builder()
+                    .title("No sync profiles yet")
+                    .subtitle("Browse to a Drive folder, choose a mode above, and click '+ Add Sync Pair'")
+                    .build();
+                profiles_list.append(&empty);
+                return;
+            }
+            for prof in profiles {
+                let row = adw::ActionRow::builder()
+                    .title(&prof.name)
+                    .subtitle(&format!(
+                        "{}  |  {} ↔ Drive: {}",
+                        prof.mode.label(),
+                        prof.local_path.display(),
+                        prof.remote_folder_name
+                    ))
+                    .build();
+
+                let run_btn = gtk::Button::with_label("Run Now");
+                run_btn.set_valign(gtk::Align::Center);
+                {
+                    let shared = Arc::clone(&shared);
+                    let prof_clone = prof.clone();
+                    let ev_tx = ev_tx.clone();
+                    run_btn.connect_clicked(move |_| {
+                        let shared_bg = Arc::clone(&shared);
+                        let p = prof_clone.clone();
+                        let ev_tx = ev_tx.clone();
+                        shared.rt.spawn(async move {
+                            let res = shared_bg
+                                .engine
+                                .sync_folders(
+                                    &p.local_path,
+                                    &p.remote_folder_id,
+                                    &p.remote_folder_name,
+                                    p.mode,
+                                )
+                                .await;
+                            match res {
+                                Ok(sum) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!(
+                                        "Profile '{}' finished: {} done, {} skipped, {} failed",
+                                        p.name, sum.completed, sum.skipped, sum.failed
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!("Sync failed: {e}")));
+                                }
+                            }
+                        });
+                    });
+                }
+
+                let sw = gtk::Switch::new();
+                sw.set_active(prof.enabled);
+                sw.set_valign(gtk::Align::Center);
+                {
+                    let shared = Arc::clone(&shared);
+                    let pid = prof.id.clone();
+                    sw.connect_state_set(move |_, active| {
+                        if let Ok(mut cfg) = shared.config.lock() {
+                            if let Some(p) = cfg.sync_profiles.iter_mut().find(|x| x.id == pid) {
+                                p.enabled = active;
+                            }
+                            let _ = cfg.save();
+                        }
+                        glib::Propagation::Proceed
+                    });
+                }
+
+                row.add_suffix(&run_btn);
+                row.add_suffix(&sw);
+                profiles_list.append(&row);
+            }
+        })
+    };
+    rebuild_profiles_ui();
+
+    // =========================================================================
+    // Wire Up Button Handlers
+    // =========================================================================
+
+    // 1. Sign in with Google (opens Vivaldi / default browser)
+    {
+        let shared = Arc::clone(&shared);
+        let ev_tx = ev_tx.clone();
+        sign_in_btn.connect_clicked(move |_| {
+            let shared_bg = Arc::clone(&shared);
+            let ev_tx = ev_tx.clone();
+            let _ = ev_tx.send(UiEvent::Toast(
+                "Opening your default browser (Vivaldi) for Google Sign-In...".into(),
+            ));
+            shared.rt.spawn(async move {
+                match shared_bg.auth.sign_in_with_browser().await {
+                    Ok(tokens) => {
+                        let _ = ev_tx.send(UiEvent::SignedIn(tokens.account_email));
+                    }
+                    Err(e) => {
+                        shared_bg.logger.error("Auth", format!("Sign-In failed: {e}"));
+                        let _ = ev_tx.send(UiEvent::Toast(format!("Sign-In failed: {e}")));
+                    }
+                }
+            });
+        });
+    }
+
+    // 2. Sign Out
+    {
+        let shared = Arc::clone(&shared);
+        let ev_tx = ev_tx.clone();
+        sign_out_btn.connect_clicked(move |_| {
+            let shared_bg = Arc::clone(&shared);
+            let ev_tx = ev_tx.clone();
+            shared.rt.spawn(async move {
+                let _ = shared_bg.auth.sign_out().await;
+                let _ = ev_tx.send(UiEvent::SignedOut);
+            });
+        });
+    }
+
+    // 3. Import client_secret.json
+    {
+        let shared = Arc::clone(&shared);
+        let window = window.clone();
+        let ev_tx = ev_tx.clone();
+        btn_import_oauth.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder()
+                .title("Select Google Cloud Desktop client_secret.json")
+                .build();
+            let shared = Arc::clone(&shared);
+            let ev_tx = ev_tx.clone();
+            dialog.open(Some(&window), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res {
+                    if let Some(path) = file.path() {
+                        let shared_bg = Arc::clone(&shared);
+                        let ev_tx = ev_tx.clone();
+                        shared.rt.spawn(async move {
+                            match shared_bg.auth.import_client_secret_file(&path).await {
+                                Ok(saved) => {
+                                    if let Ok(mut cfg) = shared_bg.config.lock() {
+                                        cfg.oauth_client_path = Some(saved.clone());
+                                        let _ = cfg.save();
+                                    }
+                                    let _ = ev_tx.send(UiEvent::OAuthImported(
+                                        saved.display().to_string(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!(
+                                        "Invalid client_secret.json: {e}"
+                                    )));
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    // 4. Upload Folder (Recursive with all subfolders)
+    {
+        let shared = Arc::clone(&shared);
+        let window = window.clone();
+        let browser_state = Rc::clone(&browser_state);
+        let ev_tx = ev_tx.clone();
+        btn_upload_folder.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder()
+                .title("Select Local Folder to Upload (Includes All Subfolders)")
+                .build();
+            let shared = Arc::clone(&shared);
+            let remote_parent_id = browser_state.borrow().current_folder_id();
+            let ev_tx = ev_tx.clone();
+            dialog.select_folder(Some(&window), gio::Cancellable::NONE, move |res| {
+                if let Ok(folder) = res {
+                    if let Some(path) = folder.path() {
+                        let folder_name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Uploaded Folder")
+                            .to_string();
+                        let shared_bg = Arc::clone(&shared);
+                        let ev_tx = ev_tx.clone();
+                        shared.rt.spawn(async move {
+                            match shared_bg
+                                .engine
+                                .upload_folder_recursive(&path, &remote_parent_id, &folder_name)
+                                .await
+                            {
+                                Ok(sum) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!(
+                                        "Folder upload done: {} uploaded, {} skipped, {} failed",
+                                        sum.completed, sum.skipped, sum.failed
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!("Upload error: {e}")));
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    // 5. Upload Selected Files
+    {
+        let shared = Arc::clone(&shared);
+        let window = window.clone();
+        let browser_state = Rc::clone(&browser_state);
+        let ev_tx = ev_tx.clone();
+        btn_upload_files.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder()
+                .title("Select Files to Upload to Current Drive Folder")
+                .build();
+            let shared = Arc::clone(&shared);
+            let remote_id = browser_state.borrow().current_folder_id();
+            let remote_name = browser_state.borrow().current_folder_name();
+            let ev_tx = ev_tx.clone();
+            dialog.open_multiple(Some(&window), gio::Cancellable::NONE, move |res| {
+                if let Ok(list) = res {
+                    let mut paths = Vec::new();
+                    for i in 0..list.n_items() {
+                        if let Some(obj) = list.item(i) {
+                            if let Ok(file) = obj.downcast::<gio::File>() {
+                                if let Some(p) = file.path() {
+                                    paths.push(p);
+                                }
+                            }
+                        }
+                    }
+                    if !paths.is_empty() {
+                        let shared_bg = Arc::clone(&shared);
+                        let ev_tx = ev_tx.clone();
+                        shared.rt.spawn(async move {
+                            match shared_bg
+                                .engine
+                                .upload_selected_files(&paths, &remote_id, &remote_name)
+                                .await
+                            {
+                                Ok(sum) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!(
+                                        "Files uploaded: {} done, {} skipped, {} failed",
+                                        sum.completed, sum.skipped, sum.failed
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!("Upload error: {e}")));
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    // 6. Download Current Drive Folder (Recursive) — shared by both Transfers tab & Browser tab
+    let connect_download_folder_btn = |btn: &gtk::Button| {
+        let shared = Arc::clone(&shared);
+        let window = window.clone();
+        let browser_state = Rc::clone(&browser_state);
+        let ev_tx = ev_tx.clone();
+        btn.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder()
+                .title("Choose Local Destination Folder (Downloads All Subfolders)")
+                .build();
+            let shared = Arc::clone(&shared);
+            let remote_id = browser_state.borrow().current_folder_id();
+            let remote_name = browser_state.borrow().current_folder_name();
+            let ev_tx = ev_tx.clone();
+            dialog.select_folder(Some(&window), gio::Cancellable::NONE, move |res| {
+                if let Ok(folder) = res {
+                    if let Some(dest) = folder.path() {
+                        let shared_bg = Arc::clone(&shared);
+                        let ev_tx = ev_tx.clone();
+                        shared.rt.spawn(async move {
+                            match shared_bg
+                                .engine
+                                .download_folder_recursive(&remote_id, &remote_name, &dest)
+                                .await
+                            {
+                                Ok(sum) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!(
+                                        "Folder download done: {} downloaded, {} skipped, {} failed",
+                                        sum.completed, sum.skipped, sum.failed
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!("Download error: {e}")));
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    };
+    connect_download_folder_btn(&btn_download_folder);
+    connect_download_folder_btn(&btn_dl_this_folder);
+
+    // 7. Download Selected Files from Drive Browser
+    {
+        let shared = Arc::clone(&shared);
+        let window = window.clone();
+        let browser_state = Rc::clone(&browser_state);
+        let ev_tx = ev_tx.clone();
+        btn_dl_selected.connect_clicked(move |_| {
+            let selected: Vec<DriveFile> = {
+                let bs = browser_state.borrow();
+                bs.current_files
+                    .iter()
+                    .filter(|f| bs.selected_ids.contains(&f.id))
+                    .cloned()
+                    .collect()
+            };
+            if selected.is_empty() {
+                let _ = ev_tx.send(UiEvent::Toast("Check one or more files in the list first".into()));
+                return;
+            }
+            let dialog = gtk::FileDialog::builder()
+                .title("Choose Local Folder for Selected Files")
+                .build();
+            let shared = Arc::clone(&shared);
+            let ev_tx = ev_tx.clone();
+            dialog.select_folder(Some(&window), gio::Cancellable::NONE, move |res| {
+                if let Ok(folder) = res {
+                    if let Some(dest) = folder.path() {
+                        let shared_bg = Arc::clone(&shared);
+                        let ev_tx = ev_tx.clone();
+                        shared.rt.spawn(async move {
+                            match shared_bg
+                                .engine
+                                .download_selected_files(&selected, &dest)
+                                .await
+                            {
+                                Ok(sum) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!(
+                                        "Selected files downloaded: {} done, {} skipped, {} failed",
+                                        sum.completed, sum.skipped, sum.failed
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(UiEvent::Toast(format!("Download error: {e}")));
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    // 8. Pause / Resume & Resume Pending (Integrity Check)
+    {
+        let shared = Arc::clone(&shared);
+        let tray_paused_flag = Arc::clone(&tray_paused_flag);
+        btn_pause_resume.connect_clicked(move |btn| {
+            let next = !shared.engine.is_paused();
+            shared.engine.set_paused(next);
+            tray_paused_flag.store(next, Ordering::SeqCst);
+            btn.set_label(if next { "Resume" } else { "Pause" });
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let ev_tx = ev_tx.clone();
+        btn_resume_pending.connect_clicked(move |_| {
+            let shared_bg = Arc::clone(&shared);
+            let ev_tx = ev_tx.clone();
+            shared.rt.spawn(async move {
+                match shared_bg.engine.resume_pending_items().await {
+                    Ok(sum) => {
+                        let _ = ev_tx.send(UiEvent::Toast(format!(
+                            "Resume finished: {} done, {} skipped, {} failed",
+                            sum.completed, sum.skipped, sum.failed
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = ev_tx.send(UiEvent::Toast(format!("Resume error: {e}")));
+                    }
+                }
+            });
+        });
+    }
+
+    // 9. Drive Browser Up & Refresh
+    {
+        let browser_state = Rc::clone(&browser_state);
+        let trigger_drive_load = trigger_drive_load.clone();
+        btn_refresh.connect_clicked(move |_| {
+            let fid = browser_state.borrow().current_folder_id();
+            trigger_drive_load(fid);
+        });
+    }
+    {
+        let browser_state = Rc::clone(&browser_state);
+        let trigger_drive_load = trigger_drive_load.clone();
+        btn_up.connect_clicked(move |_| {
+            let fid = {
+                let mut bs = browser_state.borrow_mut();
+                if bs.path_stack.len() > 1 {
+                    bs.path_stack.pop();
+                }
+                bs.current_folder_id()
+            };
+            trigger_drive_load(fid);
+        });
+    }
+
+    // 10. Add Sync Profile & Sync All
+    {
+        let shared = Arc::clone(&shared);
+        let window = window.clone();
+        let browser_state = Rc::clone(&browser_state);
+        let mode_dropdown = mode_dropdown.clone();
+        let rebuild_profiles_ui = Rc::clone(&rebuild_profiles_ui);
+        btn_add_profile.connect_clicked(move |_| {
+            let mode = match mode_dropdown.selected() {
+                0 => TransferMode::SyncBidirectional,
+                1 => TransferMode::SyncOneWayUp,
+                2 => TransferMode::SyncOneWayDown,
+                3 => TransferMode::UploadFolder,
+                _ => TransferMode::DownloadFolder,
+            };
+            let remote_id = browser_state.borrow().current_folder_id();
+            let remote_name = browser_state.borrow().current_folder_name();
+            let dialog = gtk::FileDialog::builder()
+                .title("Select Local Folder for Sync Profile")
+                .build();
+            let shared = Arc::clone(&shared);
+            let rebuild_profiles_ui = Rc::clone(&rebuild_profiles_ui);
+            dialog.select_folder(Some(&window), gio::Cancellable::NONE, move |res| {
+                if let Ok(folder) = res {
+                    if let Some(local_path) = folder.path() {
+                        let name = local_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Sync Profile")
+                            .to_string();
+                        let profile = SyncProfile::new(
+                            name,
+                            local_path,
+                            remote_id.clone(),
+                            remote_name.clone(),
+                            mode,
+                        );
+                        if let Ok(mut cfg) = shared.config.lock() {
+                            cfg.sync_profiles.push(profile);
+                            let _ = cfg.save();
+                        }
+                        rebuild_profiles_ui();
+                    }
+                }
+            });
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let ev_tx = ev_tx.clone();
+        btn_run_all_sync.connect_clicked(move |_| {
+            let profiles: Vec<SyncProfile> = shared
+                .config
+                .lock()
+                .unwrap()
+                .sync_profiles
+                .iter()
+                .filter(|p| p.enabled)
+                .cloned()
+                .collect();
+            let shared_bg = Arc::clone(&shared);
+            let ev_tx = ev_tx.clone();
+            shared.rt.spawn(async move {
+                for p in profiles {
+                    if !shared_bg.engine.is_master_connected() {
+                        break;
+                    }
+                    let _ = shared_bg
+                        .engine
+                        .sync_folders(
+                            &p.local_path,
+                            &p.remote_folder_id,
+                            &p.remote_folder_name,
+                            p.mode,
+                        )
+                        .await;
+                }
+                let _ = ev_tx.send(UiEvent::Toast("All enabled sync profiles checked".into()));
+            });
+        });
+    }
+
+    // =========================================================================
+    // Periodic Background Sync Scheduler (respects Master Disconnect Switch!)
+    // =========================================================================
+    {
+        let shared_bg = Arc::clone(&shared);
+        shared.rt.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await; // skip immediate tick at startup
+            loop {
+                interval.tick().await;
+                if !shared_bg.engine.is_master_connected() || shared_bg.engine.is_paused() {
+                    continue;
+                }
+                if shared_bg.auth.current_account().await.is_none() {
+                    continue;
+                }
+                let profiles: Vec<SyncProfile> = shared_bg
+                    .config
+                    .lock()
+                    .unwrap()
+                    .sync_profiles
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .cloned()
+                    .collect();
+                for p in profiles {
+                    if !shared_bg.engine.is_master_connected() || shared_bg.engine.is_paused() {
+                        break;
+                    }
+                    let _ = shared_bg
+                        .engine
+                        .sync_folders(
+                            &p.local_path,
+                            &p.remote_folder_id,
+                            &p.remote_folder_name,
+                            p.mode,
+                        )
+                        .await;
+                }
+            }
+        });
+    }
+
+    // =========================================================================
+    // GTK Main-Loop Live Poller (150ms): updates Progress, Logs, Tray, & Events
+    // =========================================================================
+    let mut log_rx = shared.logger.subscribe();
+    let mut last_items_refresh = std::time::Instant::now() - Duration::from_secs(10);
+
+    let win_for_poll = window.clone();
+    let app_for_poll = app.clone();
+    let shared_for_poll = Arc::clone(&shared);
+    let trigger_load_for_poll = trigger_drive_load.clone();
+
+    glib::timeout_add_local(Duration::from_millis(150), move || {
+        // 1. Drain tray commands
+        while let Ok(cmd) = tray.rx.try_recv() {
+            match cmd {
+                TrayCommand::ShowWindow => {
+                    win_for_poll.set_visible(true);
+                    win_for_poll.present();
+                }
+                TrayCommand::ToggleConnected(state) => {
+                    master_switch.set_active(state);
+                }
+                TrayCommand::TogglePause(p) => {
+                    shared_for_poll.engine.set_paused(p);
+                    btn_pause_resume.set_label(if p { "Resume" } else { "Pause" });
+                }
+                TrayCommand::Quit => {
+                    app_for_poll.quit();
+                }
+            }
+        }
+
+        // 2. Drain typed UI events
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                UiEvent::Toast(msg) => {
+                    toast_overlay.add_toast(adw::Toast::new(&msg));
+                }
+                UiEvent::SignedIn(email) => {
+                    sign_in_btn.set_visible(false);
+                    account_label.set_text(&email);
+                    sign_out_btn.set_visible(true);
+                    toast_overlay.add_toast(adw::Toast::new(&format!("Signed in as {email}")));
+                    trigger_load_for_poll("root".to_string());
+                }
+                UiEvent::SignedOut => {
+                    sign_in_btn.set_visible(true);
+                    account_label.set_text("");
+                    sign_out_btn.set_visible(false);
+                    toast_overlay.add_toast(adw::Toast::new("Signed out of Google Drive"));
+                }
+                UiEvent::OAuthImported(path) => {
+                    oauth_status_row.set_subtitle(&format!("Configured ({path})"));
+                    toast_overlay.add_toast(adw::Toast::new("Google OAuth client_secret.json imported!"));
+                }
+                UiEvent::DriveFolderLoaded { files } => {
+                    breadcrumb_label.set_text(&browser_state.borrow().breadcrumb());
+                    {
+                        let mut bs = browser_state.borrow_mut();
+                        bs.current_files = files.clone();
+                        bs.selected_ids.clear();
+                    }
+                    while let Some(child) = drive_list.first_child() {
+                        drive_list.remove(&child);
+                    }
+                    for f in files {
+                        let row = adw::ActionRow::builder()
+                            .title(&f.name)
+                            .subtitle(&if f.is_folder() {
+                                "Folder".to_string()
+                            } else {
+                                format!(
+                                    "{}  |  MD5: {}",
+                                    format_bytes(f.size.unwrap_or(0)),
+                                    f.md5_checksum.as_deref().unwrap_or("n/a")
+                                )
+                            })
+                            .build();
+
+                        if f.is_folder() {
+                            let open_btn = gtk::Button::with_label("Open →");
+                            open_btn.set_valign(gtk::Align::Center);
+                            let fid = f.id.clone();
+                            let fname = f.name.clone();
+                            let bs = Rc::clone(&browser_state);
+                            let load_fn = trigger_load_for_poll.clone();
+                            open_btn.connect_clicked(move |_| {
+                                bs.borrow_mut().path_stack.push((fid.clone(), fname.clone()));
+                                load_fn(fid.clone());
+                            });
+                            row.add_suffix(&open_btn);
+                        } else {
+                            let chk = gtk::CheckButton::new();
+                            chk.set_valign(gtk::Align::Center);
+                            let fid = f.id.clone();
+                            let bs = Rc::clone(&browser_state);
+                            chk.connect_toggled(move |c| {
+                                let mut bs = bs.borrow_mut();
+                                if c.is_active() {
+                                    if !bs.selected_ids.contains(&fid) {
+                                        bs.selected_ids.push(fid.clone());
+                                    }
+                                } else {
+                                    bs.selected_ids.retain(|x| x != &fid);
+                                }
+                            });
+                            row.add_prefix(&chk);
+                        }
+                        drive_list.append(&row);
+                    }
+                }
+            }
+        }
+
+        // 4. Update real-time transfer progress card
+        let snap = shared_for_poll.engine.current_progress();
+        if let Some(ref f) = snap.active_file {
+            let arrow = match snap.active_direction {
+                Some(TransferDirection::Upload) => "↑ Uploading",
+                Some(TransferDirection::Download) => "↓ Downloading",
+                None => "Working",
+            };
+            active_file_label.set_text(&format!("{arrow}: {f}"));
+        } else {
+            active_file_label.set_text(&snap.status_message);
+        }
+
+        let frac = if snap.total_bytes > 0 {
+            (snap.transferred_bytes as f64 / snap.total_bytes as f64).clamp(0.0, 1.0)
+        } else if snap.total_files > 0 {
+            ((snap.completed_files + snap.skipped_files) as f64 / snap.total_files as f64)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        overall_progress.set_fraction(frac);
+        overall_progress.set_text(Some(&format!(
+            "{:.1}% ({} / {})",
+            frac * 100.0,
+            format_bytes(snap.transferred_bytes),
+            format_bytes(snap.total_bytes)
+        )));
+
+        let eta_str = match snap.eta_seconds {
+            Some(s) if s > 0 => format!("{s}s"),
+            _ => "--".to_string(),
+        };
+        stats_label.set_text(&format!(
+            "Speed: {}/s  |  ETA: {}  |  Completed: {}  |  Skipped (MD5 match): {}  |  Failed: {}",
+            format_bytes(snap.speed_bytes_per_sec as u64),
+            eta_str,
+            snap.completed_files,
+            snap.skipped_files,
+            snap.failed_files
+        ));
+
+        // 5. Refresh persisted transfer item list every 1 second
+        if last_items_refresh.elapsed() >= Duration::from_secs(1) {
+            last_items_refresh = std::time::Instant::now();
+            if let Ok(recent) = shared_for_poll.store.list_recent_items(50) {
+                while let Some(child) = items_list.first_child() {
+                    items_list.remove(&child);
+                }
+                if recent.is_empty() {
+                    let row = adw::ActionRow::builder()
+                        .title("No transfers yet")
+                        .subtitle("Use the action buttons above to upload/download folders or selected files.")
+                        .build();
+                    items_list.append(&row);
+                } else {
+                    for item in recent {
+                        let dir_icon = match item.direction {
+                            TransferDirection::Upload => "↑",
+                            TransferDirection::Download => "↓",
+                        };
+                        let status_badge = match item.status {
+                            ItemStatus::Completed => "Verified ✓",
+                            ItemStatus::Skipped => "Skipped (MD5 match)",
+                            ItemStatus::Transferring => "Transferring...",
+                            ItemStatus::Verifying => "Verifying MD5...",
+                            ItemStatus::Paused => "Paused",
+                            ItemStatus::Pending => "Queued",
+                            ItemStatus::CleaningUp => "Cleaning up...",
+                            ItemStatus::Failed => "Failed",
+                        };
+                        let pct = if item.file_size > 0 {
+                            (item.bytes_transferred as f64 / item.file_size as f64 * 100.0)
+                                .min(100.0)
+                        } else {
+                            100.0
+                        };
+                        let sub = if let Some(ref err) = item.error_message {
+                            format!(
+                                "{}  |  {} ({:.0}%)  |  Error: {}",
+                                status_badge,
+                                format_bytes(item.file_size),
+                                pct,
+                                err
+                            )
+                        } else {
+                            format!(
+                                "{}  |  {} / {} ({:.0}%)",
+                                status_badge,
+                                format_bytes(item.bytes_transferred),
+                                format_bytes(item.file_size),
+                                pct
+                            )
+                        };
+                        let row = adw::ActionRow::builder()
+                            .title(&format!("{dir_icon} {}", item.relative_path))
+                            .subtitle(&sub)
+                            .build();
+                        items_list.append(&row);
+                    }
+                }
+            }
+        }
+
+        // 6. Stream new log lines into the Detailed Logs view
+        let selected_filter = log_filter.selected();
+        while let Ok(entry) = log_rx.try_recv() {
+            let show = match selected_filter {
+                1 => entry.level == LogLevel::Transfer,
+                2 => entry.level == LogLevel::Info,
+                3 => entry.level == LogLevel::Warn,
+                4 => entry.level == LogLevel::Error,
+                _ => true,
+            };
+            if show {
+                append_log_line(&log_buffer, &entry);
+            }
+        }
+
+        glib::ControlFlow::Continue
+    });
+
+    // If already signed in on startup and connected, auto-load My Drive root
+    if initial_account.is_some() && initial_connected {
+        trigger_drive_load("root".to_string());
+    }
+
+    window.present();
+}
+
+fn append_log_line(buffer: &gtk::TextBuffer, entry: &LogEntry) {
+    let mut end = buffer.end_iter();
+    buffer.insert(&mut end, &format!("{}\n", entry.format_line()));
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GiB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MiB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KiB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}

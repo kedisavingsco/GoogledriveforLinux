@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+client_secret*.json
+tokens.json
+*.db
+*.db-wal
+*.db-shm
