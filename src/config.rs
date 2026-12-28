@@ -126,6 +126,9 @@ pub struct AppConfig {
     pub conflict_policy: ConflictPolicy,
     /// Saved folder sync / transfer profiles.
     pub sync_profiles: Vec<SyncProfile>,
+    /// Whether the user has completed or dismissed the first-open Google OAuth setup tutorial.
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppConfig {
@@ -139,6 +142,7 @@ impl Default for AppConfig {
             max_retries: 5,
             conflict_policy: ConflictPolicy::OverwriteIfHashDiffers,
             sync_profiles: Vec::new(),
+            onboarding_completed: false,
         }
     }
 }

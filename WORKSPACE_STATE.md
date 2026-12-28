@@ -16,7 +16,7 @@
 ## Current Project Files
 - `Cargo.toml` — Dependencies (GTK 4.14 / Libadwaita 1.5, tokio, reqwest, rusqlite, keyring, ksni, md-5, sha2, walkdir).
 - `src/lib.rs`, `src/main.rs` — Crate root and entry point.
-- `src/config.rs` — Persistent `AppConfig`, `TransferMode`, `ConflictPolicy`, `SyncProfile`.
+- `src/config.rs` — Persistent `AppConfig` (including `onboarding_completed`), `TransferMode`, `ConflictPolicy`, `SyncProfile`.
 - `src/logging.rs` — Daily rotating persistent log files (`~/.local/share/mintdrive/logs/`) + real-time broadcast channel.
 - `src/integrity.rs` — Streaming MD5 + size verification, `.mintdrive.part` cleanup, atomic download finalization, conflict-safe naming.
 - `src/state.rs` — SQLite WAL state store (`~/.local/share/mintdrive/state.db`) with job/item tracking and crash recovery.
@@ -24,14 +24,14 @@
 - `src/drive.rs` — `DriveBackend` trait + Google Drive REST API v3 client (resumable uploads, offset probing, HTTP Range downloads, folder ops, delete).
 - `src/transfer.rs` — `TransferEngine` with recursive folder upload/download, selected files, 1-way & 2-way sync, MD5 skip/verify, broken-file cleanup, pause/master-disconnect.
 - `src/tray.rs` — Cinnamon-compatible system tray (`ksni`).
-- `src/ui.rs` — Full GTK4 + Libadwaita 5-tab desktop UI (Transfers, Drive Browser, Sync Profiles, Detailed Logs, Settings).
+- `src/ui.rs` — Full GTK4 + Libadwaita 5-tab desktop UI (Transfers, Drive Browser, Sync Profiles, Detailed Logs, Settings) + interactive **First-Open 2-Minute Google Cloud OAuth Setup Tutorial** (`show_onboarding_tutorial`, auto-launched on first run when unconfigured, also reopenable anytime from Settings).
 - `tests/failsafe_engine_tests.rs` — 9 automated integration tests using a fault-injecting `MockDriveBackend`.
 - `README.md` — Setup guide (including 2-minute Google Cloud Desktop OAuth `client_secret.json` setup) & build/test commands.
 
 ## Verified Status
 - `cargo test`: **9 / 9 passed** (0 warnings).
 - `cargo build`: **Succeeded** (0 warnings).
-- Headless GUI launch (`xvfb-run -a env GSK_RENDERER=cairo ./target/debug/mintdrive`): **HEADLESS_GUI_LAUNCH_OK** (0 GTK/Pango warnings).
+- Headless GUI launch with first-open tutorial (`xvfb-run -a env GSK_RENDERER=cairo ./target/debug/mintdrive`): **HEADLESS_FIRST_OPEN_TUTORIAL_OK** (0 GTK/Pango warnings).
 
 ## Potential Next Steps When Resumed
 1. Build `--release` binary and package as a `.deb` for Linux Mint 22.2 (with `.desktop` launcher).

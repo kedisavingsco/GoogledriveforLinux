@@ -28,6 +28,15 @@ struct SharedApp {
     logger: AppLogger,
 }
 
+#[derive(Debug)]
+enum UiEvent {
+    Toast(String),
+    SignedIn(String),
+    SignedOut,
+    DriveFolderLoaded { files: Vec<DriveFile> },
+    OAuthImported(String),
+}
+
 #[derive(Clone)]
 struct BrowserState {
     /// Stack of (folder_id, display_name)
@@ -517,6 +526,15 @@ fn build_ui(app: &adw::Application) {
     btn_import_oauth.set_valign(gtk::Align::Center);
     oauth_status_row.add_suffix(&btn_import_oauth);
     oauth_group.add(&oauth_status_row);
+
+    let tutorial_row = adw::ActionRow::builder()
+        .title("First-Time Setup Walkthrough")
+        .subtitle("Step-by-step 2-minute guide to create &amp; import your Google Cloud Desktop OAuth JSON")
+        .build();
+    let btn_show_tutorial = gtk::Button::with_label("Open Setup Guide");
+    btn_show_tutorial.set_valign(gtk::Align::Center);
+    tutorial_row.add_suffix(&btn_show_tutorial);
+    oauth_group.add(&tutorial_row);
     settings_page.add(&oauth_group);
 
     // Assemble tabs into ViewStack
@@ -533,15 +551,6 @@ fn build_ui(app: &adw::Application) {
 
     // Note: GTK4 widgets are !Send, so we send typed UiEvent values over a channel
     // drained on the GTK main loop every 150ms. This keeps Rust + GTK4 100% thread-safe!
-    #[derive(Debug)]
-    enum UiEvent {
-        Toast(String),
-        SignedIn(String),
-        SignedOut,
-        DriveFolderLoaded { files: Vec<DriveFile> },
-        OAuthImported(String),
-    }
-
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<UiEvent>();
 
     // Helper closure to trigger Drive folder load
@@ -1352,12 +1361,278 @@ fn build_ui(app: &adw::Application) {
         glib::ControlFlow::Continue
     });
 
+    // Wire "Open Setup Guide" button in Settings
+    {
+        let window = window.clone();
+        let shared = Arc::clone(&shared);
+        let ev_tx = ev_tx.clone();
+        btn_show_tutorial.connect_clicked(move |_| {
+            show_onboarding_tutorial(&window, Arc::clone(&shared), ev_tx.clone());
+        });
+    }
+
     // If already signed in on startup and connected, auto-load My Drive root
     if initial_account.is_some() && initial_connected {
         trigger_drive_load("root".to_string());
     }
 
     window.present();
+
+    // First-open tutorial: automatically show the 2-minute Google OAuth setup walkthrough
+    // if the user hasn't completed onboarding yet and hasn't configured client_secret.json.
+    let onboarding_done = shared.config.lock().unwrap().onboarding_completed;
+    if !onboarding_done && !has_creds {
+        show_onboarding_tutorial(&window, Arc::clone(&shared), ev_tx.clone());
+    }
+}
+
+/// Interactive first-open tutorial baking in the 2-minute Google Cloud Desktop OAuth
+/// `client_secret.json` setup guide with direct browser links (opens Vivaldi),
+/// inline JSON import, and immediate "Sign in with Google".
+fn show_onboarding_tutorial(
+    parent: &adw::ApplicationWindow,
+    shared: Arc<SharedApp>,
+    ev_tx: std::sync::mpsc::Sender<UiEvent>,
+) {
+    let dialog = adw::Window::builder()
+        .title("Welcome to MintDrive — 2-Minute Setup")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(680)
+        .default_height(620)
+        .build();
+
+    let header = adw::HeaderBar::new();
+    let content_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    content_box.set_margin_top(16);
+    content_box.set_margin_bottom(16);
+    content_box.set_margin_start(20);
+    content_box.set_margin_end(20);
+
+    // Intro banner
+    let title_lbl = gtk::Label::new(Some("Connect Your Google Drive (2-Minute One-Time Setup)"));
+    title_lbl.add_css_class("title-2");
+    title_lbl.set_halign(gtk::Align::Start);
+    title_lbl.set_wrap(true);
+
+    let subtitle_lbl = gtk::Label::new(Some(
+        "MintDrive is a private, local Linux Mint app — your files and tokens never touch a third-party server. \
+         Create a free personal Google Cloud Desktop OAuth key once, then sign in permanently via Vivaldi \
+         (UFW & AdGuard-cli friendly: loopback 127.0.0.1 + outbound HTTPS 443 only).",
+    ));
+    subtitle_lbl.set_halign(gtk::Align::Start);
+    subtitle_lbl.set_wrap(true);
+    subtitle_lbl.add_css_class("dim-label");
+
+    content_box.append(&title_lbl);
+    content_box.append(&subtitle_lbl);
+
+    // Steps PreferencesGroup
+    let steps_group = adw::PreferencesGroup::builder()
+        .title("Follow These 5 Quick Steps")
+        .build();
+
+    let make_step_row = |title: &str, subtitle: &str, btn_label: &str, url: &'static str| {
+        let row = adw::ActionRow::builder()
+            .title(title)
+            .subtitle(subtitle)
+            .build();
+        let btn = gtk::Button::with_label(btn_label);
+        btn.set_valign(gtk::Align::Center);
+        btn.connect_clicked(move |_| {
+            let _ = open::that(url);
+        });
+        row.add_suffix(&btn);
+        row
+    };
+
+    steps_group.add(&make_step_row(
+        "1. Create or Select a Free Google Cloud Project",
+        "Open Google Cloud Console in Vivaldi and create a free project (e.g. 'MintDrive'). No billing needed.",
+        "Open Console ↗",
+        "https://console.cloud.google.com/projectcreate?utm_source=antigravity",
+    ));
+
+    steps_group.add(&make_step_row(
+        "2. Enable the Google Drive API",
+        "In APIs &amp; Services → Library, enable 'Google Drive API' for your project.",
+        "Open Drive API ↗",
+        "https://console.cloud.google.com/apis/library/drive.googleapis.com?utm_source=antigravity",
+    ));
+
+    steps_group.add(&make_step_row(
+        "3. Configure OAuth Consent Screen",
+        "Choose 'External', set App Name to 'MintDrive', and add your Google email under 'Test users'.",
+        "Consent Screen ↗",
+        "https://console.cloud.google.com/apis/credentials/consent?utm_source=antigravity",
+    ));
+
+    steps_group.add(&make_step_row(
+        "4. Create Desktop OAuth Client &amp; Download JSON",
+        "Click '+ Create Credentials' → 'OAuth client ID' → Application type: 'Desktop app' → Download JSON (client_secret_*.json).",
+        "Open Credentials ↗",
+        "https://console.cloud.google.com/apis/credentials?utm_source=antigravity",
+    ));
+
+    // Step 5: Inline Import status row
+    let already_has_creds = shared.rt.block_on(shared.auth.has_client_credentials());
+    let step5_row = adw::ActionRow::builder()
+        .title("5. Import client_secret.json &amp; Sign In")
+        .subtitle(if already_has_creds {
+            "✓ client_secret.json is configured! Click 'Sign in with Google' below to link your account."
+        } else {
+            "Select the downloaded client_secret_*.json file below — MintDrive saves it securely (mode 0600)."
+        })
+        .build();
+    steps_group.add(&step5_row);
+
+    content_box.append(&steps_group);
+
+    // Footer action bar
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    footer.set_margin_top(6);
+
+    let btn_skip = gtk::Button::with_label("Skip for Now");
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+
+    let btn_import = gtk::Button::with_label("Import client_secret.json...");
+    if !already_has_creds {
+        btn_import.add_css_class("suggested-action");
+    }
+
+    let btn_signin = gtk::Button::with_label("Sign in with Google");
+    btn_signin.set_sensitive(already_has_creds);
+    if already_has_creds {
+        btn_signin.add_css_class("suggested-action");
+    }
+
+    footer.append(&btn_skip);
+    footer.append(&spacer);
+    footer.append(&btn_import);
+    footer.append(&btn_signin);
+    content_box.append(&footer);
+
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&content_box)
+        .build();
+
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header);
+    toolbar_view.set_content(Some(&scroll));
+    dialog.set_content(Some(&toolbar_view));
+
+    // Helper to persist onboarding_completed = true
+    let mark_onboarding_done = {
+        let shared = Arc::clone(&shared);
+        move || {
+            if let Ok(mut cfg) = shared.config.lock() {
+                cfg.onboarding_completed = true;
+                let _ = cfg.save();
+            }
+        }
+    };
+
+    // Skip button
+    {
+        let dialog = dialog.clone();
+        let mark_done = mark_onboarding_done.clone();
+        btn_skip.connect_clicked(move |_| {
+            mark_done();
+            dialog.close();
+        });
+    }
+
+    // Inline Import client_secret.json button
+    {
+        let dialog = dialog.clone();
+        let shared = Arc::clone(&shared);
+        let ev_tx = ev_tx.clone();
+        let step5_row = step5_row.clone();
+        let btn_import_ref = btn_import.clone();
+        let btn_signin_ref = btn_signin.clone();
+        let mark_done = mark_onboarding_done.clone();
+
+        btn_import.connect_clicked(move |_| {
+            let file_dialog = gtk::FileDialog::builder()
+                .title("Select Google Cloud Desktop client_secret.json")
+                .build();
+            let shared = Arc::clone(&shared);
+            let ev_tx = ev_tx.clone();
+            let step5_row = step5_row.clone();
+            let btn_import_ref = btn_import_ref.clone();
+            let btn_signin_ref = btn_signin_ref.clone();
+            let mark_done = mark_done.clone();
+
+            file_dialog.open(Some(&dialog), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res {
+                    if let Some(path) = file.path() {
+                        let import_res = shared
+                            .rt
+                            .block_on(shared.auth.import_client_secret_file(&path));
+                        match import_res {
+                            Ok(saved) => {
+                                if let Ok(mut cfg) = shared.config.lock() {
+                                    cfg.oauth_client_path = Some(saved.clone());
+                                    cfg.onboarding_completed = true;
+                                    let _ = cfg.save();
+                                }
+                                mark_done();
+                                step5_row.set_subtitle(
+                                    "✓ client_secret.json imported! Click 'Sign in with Google' to open Vivaldi.",
+                                );
+                                btn_import_ref.remove_css_class("suggested-action");
+                                btn_signin_ref.set_sensitive(true);
+                                btn_signin_ref.add_css_class("suggested-action");
+                                let _ = ev_tx.send(UiEvent::OAuthImported(
+                                    saved.display().to_string(),
+                                ));
+                            }
+                            Err(e) => {
+                                step5_row.set_subtitle(&format!(
+                                    "Invalid file — please select a Google Desktop OAuth JSON ({e})"
+                                ));
+                                let _ = ev_tx.send(UiEvent::Toast(format!(
+                                    "Invalid client_secret.json: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // Inline Sign in with Google button
+    {
+        let dialog = dialog.clone();
+        let shared = Arc::clone(&shared);
+        let ev_tx = ev_tx.clone();
+        let mark_done = mark_onboarding_done.clone();
+        btn_signin.connect_clicked(move |_| {
+            mark_done();
+            let shared_bg = Arc::clone(&shared);
+            let ev_tx = ev_tx.clone();
+            let _ = ev_tx.send(UiEvent::Toast(
+                "Opening your default browser (Vivaldi) for Google Sign-In...".into(),
+            ));
+            shared.rt.spawn(async move {
+                match shared_bg.auth.sign_in_with_browser().await {
+                    Ok(tokens) => {
+                        let _ = ev_tx.send(UiEvent::SignedIn(tokens.account_email));
+                    }
+                    Err(e) => {
+                        shared_bg.logger.error("Auth", format!("Sign-In failed: {e}"));
+                        let _ = ev_tx.send(UiEvent::Toast(format!("Sign-In failed: {e}")));
+                    }
+                }
+            });
+            dialog.close();
+        });
+    }
+
+    dialog.present();
 }
 
 fn append_log_line(buffer: &gtk::TextBuffer, entry: &LogEntry) {
