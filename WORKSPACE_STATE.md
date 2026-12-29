@@ -2,6 +2,7 @@
 
 **Saved:** 2026-12-28
 **Workspace Path:** `/home/antigravity/mintdrive`
+**GitHub Repository:** `https://github.com/kedisavingsco/GoogledriveforLinux`
 **Target Platform:** Linux Mint 22.2 (Cinnamon, Ubuntu 24.04 base), latest kernel, Vivaldi default browser, UFW + AdGuard-cli active.
 
 ## User Requirements & Preferences
