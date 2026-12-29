@@ -656,3 +656,114 @@ fn test_parse_google_desktop_client_secret_json() {
     assert_eq!(creds.client_id, "12345.apps.googleusercontent.com");
     assert_eq!(creds.client_secret, "GOCSPX-example-secret");
 }
+
+#[tokio::test]
+async fn test_multi_folder_upload_and_mixed_folder_download() {
+    let tmp = TempDir::new().unwrap();
+    let dir_a = tmp.path().join("FolderA");
+    let dir_b = tmp.path().join("FolderB");
+    fs::create_dir_all(dir_a.join("nested_a")).unwrap();
+    fs::create_dir_all(dir_b.join("nested_b")).unwrap();
+    fs::write(dir_a.join("a1.txt"), b"alpha 1").unwrap();
+    fs::write(dir_a.join("nested_a/a2.txt"), b"alpha 2").unwrap();
+    fs::write(dir_b.join("b1.txt"), b"beta 1").unwrap();
+    fs::write(dir_b.join("nested_b/b2.txt"), b"beta 2").unwrap();
+
+    let (backend, engine, _) = build_test_engine(&tmp, 1024);
+
+    // 1. Upload both folders recursively in one call
+    let sum_up = engine
+        .upload_multiple_folders_recursive(&[dir_a.clone(), dir_b.clone()], "root", None)
+        .await
+        .unwrap();
+    assert_eq!(sum_up.completed, 4);
+    assert_eq!(sum_up.failed, 0);
+
+    // Also seed a standalone file at root
+    let standalone = backend.seed_file("root", "solo.txt", b"solo file");
+    let remote_a = backend.find_child_by_name("root", "FolderA").await.unwrap().unwrap();
+    let remote_b = backend.find_child_by_name("root", "FolderB").await.unwrap().unwrap();
+
+    // 2. Download mixed selection (1 file + 2 folders recursively)
+    let dl_dest = tmp.path().join("mixed_download");
+    let sum_dl = engine
+        .download_selected_items(&[standalone, remote_a, remote_b], &dl_dest)
+        .await
+        .unwrap();
+    assert_eq!(sum_dl.completed, 5);
+    assert_eq!(sum_dl.failed, 0);
+    assert_eq!(fs::read(dl_dest.join("solo.txt")).unwrap(), b"solo file");
+    assert_eq!(fs::read(dl_dest.join("FolderA/nested_a/a2.txt")).unwrap(), b"alpha 2");
+    assert_eq!(fs::read(dl_dest.join("FolderB/nested_b/b2.txt")).unwrap(), b"beta 2");
+}
+
+#[tokio::test]
+async fn test_date_filter_ignores_files_older_than_cutoff() {
+    use chrono::Duration;
+    use mintdrive::config::{DateFilter, DateFilterBasis};
+
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("dated_folder");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("recent.txt"), b"brand new").unwrap();
+
+    let (backend, engine, logger) = build_test_engine(&tmp, 1024);
+
+    // Cutoff set to 1 day in the future -> every current file is strictly older -> must be ignored!
+    let future_filter = DateFilter {
+        cutoff_utc: Utc::now() + Duration::days(1),
+        basis: DateFilterBasis::Modified,
+    };
+    let sum_ignored = engine
+        .upload_folder_recursive_filtered(&src, "root", "dated_folder", Some(&future_filter))
+        .await
+        .unwrap();
+    assert_eq!(sum_ignored.completed, 0);
+    assert_eq!(sum_ignored.skipped, 1);
+    assert_eq!(backend.count_files(), 0);
+
+    let log_text = fs::read_to_string(logger.current_log_file()).unwrap();
+    assert!(log_text.contains("IGNORED"));
+
+    // Cutoff set to 1 day in the past -> file is newer -> must be uploaded!
+    let past_filter = DateFilter {
+        cutoff_utc: Utc::now() - Duration::days(1),
+        basis: DateFilterBasis::CreatedOrModified,
+    };
+    let sum_included = engine
+        .upload_folder_recursive_filtered(&src, "root", "dated_folder", Some(&past_filter))
+        .await
+        .unwrap();
+    assert_eq!(sum_included.completed, 1);
+    assert_eq!(backend.count_files(), 1);
+}
+
+#[test]
+fn test_v01_config_json_backward_compatibility() {
+    use mintdrive::config::{AppConfig, AppTheme};
+
+    // Simulate an existing v0.1.0 user config.json with NO onboarding_completed, theme, or prompt_date_filter
+    let legacy_json = r#"{
+        "background_mode": true,
+        "master_connected": true,
+        "oauth_client_path": "/home/user/.config/mintdrive/client_secret.json",
+        "chunk_size_bytes": 8388608,
+        "max_retries": 5,
+        "conflict_policy": "OverwriteIfHashDiffers",
+        "sync_profiles": []
+    }"#;
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("config.json");
+    fs::write(&path, legacy_json).unwrap();
+
+    let cfg = AppConfig::load_from(&path).unwrap();
+    assert!(cfg.background_mode);
+    assert!(cfg.master_connected);
+    assert_eq!(
+        cfg.oauth_client_path.as_deref(),
+        Some(std::path::Path::new("/home/user/.config/mintdrive/client_secret.json"))
+    );
+    assert_eq!(cfg.theme, AppTheme::System);
+    assert!(cfg.prompt_date_filter);
+}
+

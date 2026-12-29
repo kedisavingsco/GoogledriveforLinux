@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=MintDrive
+GenericName=Google Drive Client
+Comment=Fast, failsafe native Google Drive client for Linux (Rust + GTK4)
+Exec=mintdrive
+Icon=mintdrive
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+Keywords=google;drive;cloud;sync;backup;upload;download;
+StartupNotify=true
+StartupWMClass=com.mintdrive.app

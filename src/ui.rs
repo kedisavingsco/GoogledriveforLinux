@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::auth::AuthManager;
-use crate::config::{AppConfig, AppTheme, ConflictPolicy, SyncProfile, TransferMode};
+use crate::config::{
+    AppConfig, AppTheme, ConflictPolicy, DateFilter, DateFilterBasis, SyncProfile, TransferMode,
+};
 use crate::drive::{DriveBackend, DriveFile, GoogleDriveClient};
 use crate::logging::{AppLogger, LogEntry, LogLevel};
 use crate::state::{ItemStatus, StateStore, TransferDirection};
@@ -275,7 +277,7 @@ fn build_ui(app: &adw::Application) {
 
     // Quick action bar
     let action_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let btn_upload_folder = gtk::Button::with_label("Upload Folder (Recursive)");
+    let btn_upload_folder = gtk::Button::with_label("Upload Folder(s) (Recursive)");
     btn_upload_folder.add_css_class("suggested-action");
     let btn_upload_files = gtk::Button::with_label("Upload Selected Files");
     let btn_download_folder = gtk::Button::with_label("Download Current Drive Folder");
@@ -345,7 +347,7 @@ fn build_ui(app: &adw::Application) {
     breadcrumb_label.set_hexpand(true);
     breadcrumb_label.set_halign(gtk::Align::Start);
     breadcrumb_label.add_css_class("heading");
-    let btn_dl_selected = gtk::Button::with_label("Download Selected Files");
+    let btn_dl_selected = gtk::Button::with_label("Download Selected (Files & Folders)");
     let btn_dl_this_folder = gtk::Button::with_label("Download This Folder (Recursive)");
     btn_dl_this_folder.add_css_class("suggested-action");
 
@@ -570,6 +572,37 @@ fn build_ui(app: &adw::Application) {
         });
     }
     bg_group.add(&conflict_row);
+
+    let date_filter_switch_row = adw::SwitchRow::builder()
+        .title("Ask Date Filter Before Upload / Sync")
+        .subtitle("Show an optional dialog to ignore files modified/created before a chosen date")
+        .active(shared.config.lock().unwrap().prompt_date_filter)
+        .build();
+    {
+        let shared = Arc::clone(&shared);
+        date_filter_switch_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            if let Ok(mut cfg) = shared.config.lock() {
+                cfg.prompt_date_filter = active;
+                let _ = cfg.save();
+            }
+            shared.logger.info(
+                "Settings",
+                format!(
+                    "Pre-transfer date filter dialog set to {}",
+                    if active { "ON" } else { "OFF" }
+                ),
+            );
+        });
+    }
+    bg_group.add(&date_filter_switch_row);
+
+    let version_row = adw::ActionRow::builder()
+        .title(&format!("MintDrive v{}", env!("CARGO_PKG_VERSION")))
+        .subtitle("Update anytime by re-running install.sh — keeps all saved credentials &amp; settings")
+        .build();
+    bg_group.add(&version_row);
+
     settings_page.add(&bg_group);
 
     // Google OAuth Client Credentials group
@@ -646,6 +679,7 @@ fn build_ui(app: &adw::Application) {
     // Helper to rebuild Sync Profiles ListBox
     let rebuild_profiles_ui = {
         let shared = Arc::clone(&shared);
+        let window = window.clone();
         let profiles_list = profiles_list.clone();
         let ev_tx = ev_tx.clone();
         Rc::new(move || {
@@ -676,34 +710,53 @@ fn build_ui(app: &adw::Application) {
                 run_btn.set_valign(gtk::Align::Center);
                 {
                     let shared = Arc::clone(&shared);
+                    let window_ref = window.clone();
                     let prof_clone = prof.clone();
                     let ev_tx = ev_tx.clone();
                     run_btn.connect_clicked(move |_| {
-                        let shared_bg = Arc::clone(&shared);
-                        let p = prof_clone.clone();
-                        let ev_tx = ev_tx.clone();
-                        shared.rt.spawn(async move {
-                            let res = shared_bg
-                                .engine
-                                .sync_folders(
-                                    &p.local_path,
-                                    &p.remote_folder_id,
-                                    &p.remote_folder_name,
-                                    p.mode,
-                                )
-                                .await;
-                            match res {
-                                Ok(sum) => {
-                                    let _ = ev_tx.send(UiEvent::Toast(format!(
-                                        "Profile '{}' finished: {} done, {} skipped, {} failed",
-                                        p.name, sum.completed, sum.skipped, sum.failed
-                                    )));
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::Toast(format!("Sync failed: {e}")));
-                                }
+                        let prompt_df = shared.config.lock().unwrap().prompt_date_filter;
+                        let start_sync = {
+                            let shared = Arc::clone(&shared);
+                            let p = prof_clone.clone();
+                            let ev_tx = ev_tx.clone();
+                            move |date_filter: Option<DateFilter>| {
+                                let shared_bg = Arc::clone(&shared);
+                                let p = p.clone();
+                                let ev_tx = ev_tx.clone();
+                                shared.rt.spawn(async move {
+                                    let res = shared_bg
+                                        .engine
+                                        .sync_folders_filtered(
+                                            &p.local_path,
+                                            &p.remote_folder_id,
+                                            &p.remote_folder_name,
+                                            p.mode,
+                                            date_filter.as_ref(),
+                                        )
+                                        .await;
+                                    match res {
+                                        Ok(sum) => {
+                                            let _ = ev_tx.send(UiEvent::Toast(format!(
+                                                "Profile '{}' finished: {} done, {} skipped/filtered, {} failed",
+                                                p.name, sum.completed, sum.skipped, sum.failed
+                                            )));
+                                        }
+                                        Err(e) => {
+                                            let _ = ev_tx.send(UiEvent::Toast(format!("Sync failed: {e}")));
+                                        }
+                                    }
+                                });
                             }
-                        });
+                        };
+                        if prompt_df {
+                            show_date_filter_dialog(
+                                &window_ref,
+                                &format!("Sync Profile: {}", prof_clone.name),
+                                start_sync,
+                            );
+                        } else {
+                            start_sync(None);
+                        }
                     });
                 }
 
@@ -814,7 +867,7 @@ fn build_ui(app: &adw::Application) {
         });
     }
 
-    // 4. Upload Folder (Recursive with all subfolders)
+    // 4. Upload Folder(s) (Multi-Folder Selection + Recursive Subfolders + Optional Date Filter)
     {
         let shared = Arc::clone(&shared);
         let window = window.clone();
@@ -822,45 +875,80 @@ fn build_ui(app: &adw::Application) {
         let ev_tx = ev_tx.clone();
         btn_upload_folder.connect_clicked(move |_| {
             let dialog = gtk::FileDialog::builder()
-                .title("Select Local Folder to Upload (Includes All Subfolders)")
+                .title("Select One or More Local Folders to Upload (Includes All Subfolders)")
                 .build();
             let shared = Arc::clone(&shared);
+            let window_ref = window.clone();
             let remote_parent_id = browser_state.borrow().current_folder_id();
             let ev_tx = ev_tx.clone();
-            dialog.select_folder(Some(&window), gio::Cancellable::NONE, move |res| {
-                if let Ok(folder) = res {
-                    if let Some(path) = folder.path() {
-                        let folder_name = path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Uploaded Folder")
-                            .to_string();
-                        let shared_bg = Arc::clone(&shared);
-                        let ev_tx = ev_tx.clone();
-                        shared.rt.spawn(async move {
-                            match shared_bg
-                                .engine
-                                .upload_folder_recursive(&path, &remote_parent_id, &folder_name)
-                                .await
-                            {
-                                Ok(sum) => {
-                                    let _ = ev_tx.send(UiEvent::Toast(format!(
-                                        "Folder upload done: {} uploaded, {} skipped, {} failed",
-                                        sum.completed, sum.skipped, sum.failed
-                                    )));
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::Toast(format!("Upload error: {e}")));
+            dialog.select_multiple_folders(Some(&window), gio::Cancellable::NONE, move |res| {
+                if let Ok(list) = res {
+                    let mut dirs = Vec::new();
+                    for i in 0..list.n_items() {
+                        if let Some(obj) = list.item(i) {
+                            if let Ok(file) = obj.downcast::<gio::File>() {
+                                if let Some(p) = file.path() {
+                                    dirs.push(p);
                                 }
                             }
-                        });
+                        }
+                    }
+                    if dirs.is_empty() {
+                        return;
+                    }
+                    let dir_count = dirs.len();
+                    let prompt_df = shared.config.lock().unwrap().prompt_date_filter;
+                    let start_upload = {
+                        let shared = Arc::clone(&shared);
+                        let remote_parent_id = remote_parent_id.clone();
+                        let ev_tx = ev_tx.clone();
+                        move |date_filter: Option<DateFilter>| {
+                            let shared_bg = Arc::clone(&shared);
+                            let dirs_bg = dirs.clone();
+                            let remote_parent_bg = remote_parent_id.clone();
+                            let ev_tx = ev_tx.clone();
+                            shared.rt.spawn(async move {
+                                match shared_bg
+                                    .engine
+                                    .upload_multiple_folders_recursive(
+                                        &dirs_bg,
+                                        &remote_parent_bg,
+                                        date_filter.as_ref(),
+                                    )
+                                    .await
+                                {
+                                    Ok(sum) => {
+                                        let _ = ev_tx.send(UiEvent::Toast(format!(
+                                            "Uploaded {} folder(s): {} done, {} skipped/filtered, {} failed",
+                                            dirs_bg.len(),
+                                            sum.completed,
+                                            sum.skipped,
+                                            sum.failed
+                                        )));
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(UiEvent::Toast(format!("Upload error: {e}")));
+                                    }
+                                }
+                            });
+                        }
+                    };
+
+                    if prompt_df {
+                        show_date_filter_dialog(
+                            &window_ref,
+                            &format!("Upload {dir_count} Selected Folder(s)"),
+                            start_upload,
+                        );
+                    } else {
+                        start_upload(None);
                     }
                 }
             });
         });
     }
 
-    // 5. Upload Selected Files
+    // 5. Upload Selected Files (with Optional Date Filter)
     {
         let shared = Arc::clone(&shared);
         let window = window.clone();
@@ -871,6 +959,7 @@ fn build_ui(app: &adw::Application) {
                 .title("Select Files to Upload to Current Drive Folder")
                 .build();
             let shared = Arc::clone(&shared);
+            let window_ref = window.clone();
             let remote_id = browser_state.borrow().current_folder_id();
             let remote_name = browser_state.borrow().current_folder_name();
             let ev_tx = ev_tx.clone();
@@ -886,26 +975,55 @@ fn build_ui(app: &adw::Application) {
                             }
                         }
                     }
-                    if !paths.is_empty() {
-                        let shared_bg = Arc::clone(&shared);
+                    if paths.is_empty() {
+                        return;
+                    }
+                    let file_count = paths.len();
+                    let prompt_df = shared.config.lock().unwrap().prompt_date_filter;
+                    let start_upload = {
+                        let shared = Arc::clone(&shared);
+                        let remote_id = remote_id.clone();
+                        let remote_name = remote_name.clone();
                         let ev_tx = ev_tx.clone();
-                        shared.rt.spawn(async move {
-                            match shared_bg
-                                .engine
-                                .upload_selected_files(&paths, &remote_id, &remote_name)
-                                .await
-                            {
-                                Ok(sum) => {
-                                    let _ = ev_tx.send(UiEvent::Toast(format!(
-                                        "Files uploaded: {} done, {} skipped, {} failed",
-                                        sum.completed, sum.skipped, sum.failed
-                                    )));
+                        move |date_filter: Option<DateFilter>| {
+                            let shared_bg = Arc::clone(&shared);
+                            let paths_bg = paths.clone();
+                            let remote_id_bg = remote_id.clone();
+                            let remote_name_bg = remote_name.clone();
+                            let ev_tx = ev_tx.clone();
+                            shared.rt.spawn(async move {
+                                match shared_bg
+                                    .engine
+                                    .upload_selected_files_filtered(
+                                        &paths_bg,
+                                        &remote_id_bg,
+                                        &remote_name_bg,
+                                        date_filter.as_ref(),
+                                    )
+                                    .await
+                                {
+                                    Ok(sum) => {
+                                        let _ = ev_tx.send(UiEvent::Toast(format!(
+                                            "Files uploaded: {} done, {} skipped/filtered, {} failed",
+                                            sum.completed, sum.skipped, sum.failed
+                                        )));
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(UiEvent::Toast(format!("Upload error: {e}")));
+                                    }
                                 }
-                                Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::Toast(format!("Upload error: {e}")));
-                                }
-                            }
-                        });
+                            });
+                        }
+                    };
+
+                    if prompt_df {
+                        show_date_filter_dialog(
+                            &window_ref,
+                            &format!("Upload {file_count} Selected File(s)"),
+                            start_upload,
+                        );
+                    } else {
+                        start_upload(None);
                     }
                 }
             });
@@ -956,7 +1074,7 @@ fn build_ui(app: &adw::Application) {
     connect_download_folder_btn(&btn_download_folder);
     connect_download_folder_btn(&btn_dl_this_folder);
 
-    // 7. Download Selected Files from Drive Browser
+    // 7. Download Selected Files & Multiple Folders from Drive Browser
     {
         let shared = Arc::clone(&shared);
         let window = window.clone();
@@ -972,11 +1090,13 @@ fn build_ui(app: &adw::Application) {
                     .collect()
             };
             if selected.is_empty() {
-                let _ = ev_tx.send(UiEvent::Toast("Check one or more files in the list first".into()));
+                let _ = ev_tx.send(UiEvent::Toast(
+                    "Check one or more files or folders in the list first".into(),
+                ));
                 return;
             }
             let dialog = gtk::FileDialog::builder()
-                .title("Choose Local Folder for Selected Files")
+                .title("Choose Local Folder for Selected Files & Folders")
                 .build();
             let shared = Arc::clone(&shared);
             let ev_tx = ev_tx.clone();
@@ -988,12 +1108,12 @@ fn build_ui(app: &adw::Application) {
                         shared.rt.spawn(async move {
                             match shared_bg
                                 .engine
-                                .download_selected_files(&selected, &dest)
+                                .download_selected_items(&selected, &dest)
                                 .await
                             {
                                 Ok(sum) => {
                                     let _ = ev_tx.send(UiEvent::Toast(format!(
-                                        "Selected files downloaded: {} done, {} skipped, {} failed",
+                                        "Selected items downloaded: {} done, {} skipped, {} failed",
                                         sum.completed, sum.skipped, sum.failed
                                     )));
                                 }
@@ -1114,6 +1234,7 @@ fn build_ui(app: &adw::Application) {
     }
     {
         let shared = Arc::clone(&shared);
+        let window = window.clone();
         let ev_tx = ev_tx.clone();
         btn_run_all_sync.connect_clicked(move |_| {
             let profiles: Vec<SyncProfile> = shared
@@ -1125,25 +1246,43 @@ fn build_ui(app: &adw::Application) {
                 .filter(|p| p.enabled)
                 .cloned()
                 .collect();
-            let shared_bg = Arc::clone(&shared);
-            let ev_tx = ev_tx.clone();
-            shared.rt.spawn(async move {
-                for p in profiles {
-                    if !shared_bg.engine.is_master_connected() {
-                        break;
-                    }
-                    let _ = shared_bg
-                        .engine
-                        .sync_folders(
-                            &p.local_path,
-                            &p.remote_folder_id,
-                            &p.remote_folder_name,
-                            p.mode,
-                        )
-                        .await;
+            if profiles.is_empty() {
+                let _ = ev_tx.send(UiEvent::Toast("No enabled sync profiles to run".into()));
+                return;
+            }
+            let prompt_df = shared.config.lock().unwrap().prompt_date_filter;
+            let start_all = {
+                let shared = Arc::clone(&shared);
+                let ev_tx = ev_tx.clone();
+                move |date_filter: Option<DateFilter>| {
+                    let shared_bg = Arc::clone(&shared);
+                    let profiles_bg = profiles.clone();
+                    let ev_tx = ev_tx.clone();
+                    shared.rt.spawn(async move {
+                        for p in profiles_bg {
+                            if !shared_bg.engine.is_master_connected() {
+                                break;
+                            }
+                            let _ = shared_bg
+                                .engine
+                                .sync_folders_filtered(
+                                    &p.local_path,
+                                    &p.remote_folder_id,
+                                    &p.remote_folder_name,
+                                    p.mode,
+                                    date_filter.as_ref(),
+                                )
+                                .await;
+                        }
+                        let _ = ev_tx.send(UiEvent::Toast("All enabled sync profiles checked".into()));
+                    });
                 }
-                let _ = ev_tx.send(UiEvent::Toast("All enabled sync profiles checked".into()));
-            });
+            };
+            if prompt_df {
+                show_date_filter_dialog(&window, "Sync All Enabled Profiles", start_all);
+            } else {
+                start_all(None);
+            }
         });
     }
 
@@ -1259,7 +1398,7 @@ fn build_ui(app: &adw::Application) {
                         let row = adw::ActionRow::builder()
                             .title(&f.name)
                             .subtitle(&if f.is_folder() {
-                                "Folder".to_string()
+                                "Folder (check to include in multi-folder download, or click Open)".to_string()
                             } else {
                                 format!(
                                     "{}  |  MD5: {}",
@@ -1268,6 +1407,23 @@ fn build_ui(app: &adw::Application) {
                                 )
                             })
                             .build();
+
+                        // Both folders and files can be checked for batch download!
+                        let chk = gtk::CheckButton::new();
+                        chk.set_valign(gtk::Align::Center);
+                        let fid_chk = f.id.clone();
+                        let bs_chk = Rc::clone(&browser_state);
+                        chk.connect_toggled(move |c| {
+                            let mut bs = bs_chk.borrow_mut();
+                            if c.is_active() {
+                                if !bs.selected_ids.contains(&fid_chk) {
+                                    bs.selected_ids.push(fid_chk.clone());
+                                }
+                            } else {
+                                bs.selected_ids.retain(|x| x != &fid_chk);
+                            }
+                        });
+                        row.add_prefix(&chk);
 
                         if f.is_folder() {
                             let open_btn = gtk::Button::with_label("Open →");
@@ -1281,22 +1437,6 @@ fn build_ui(app: &adw::Application) {
                                 load_fn(fid.clone());
                             });
                             row.add_suffix(&open_btn);
-                        } else {
-                            let chk = gtk::CheckButton::new();
-                            chk.set_valign(gtk::Align::Center);
-                            let fid = f.id.clone();
-                            let bs = Rc::clone(&browser_state);
-                            chk.connect_toggled(move |c| {
-                                let mut bs = bs.borrow_mut();
-                                if c.is_active() {
-                                    if !bs.selected_ids.contains(&fid) {
-                                        bs.selected_ids.push(fid.clone());
-                                    }
-                                } else {
-                                    bs.selected_ids.retain(|x| x != &fid);
-                                }
-                            });
-                            row.add_prefix(&chk);
                         }
                         drive_list.append(&row);
                     }
@@ -1694,6 +1834,176 @@ fn show_onboarding_tutorial(
                 }
             });
             dialog.close();
+        });
+    }
+
+    dialog.present();
+}
+
+/// Optional pre-transfer modal dialog allowing the user to ignore files modified or created
+/// before a specific calendar date when uploading or syncing.
+fn show_date_filter_dialog<F>(parent: &adw::ApplicationWindow, job_title: &str, on_start: F)
+where
+    F: Fn(Option<DateFilter>) + 'static,
+{
+    let dialog = adw::Window::builder()
+        .title("Transfer Date Filter (Optional)")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(440)
+        .default_height(460)
+        .build();
+
+    let header = adw::HeaderBar::new();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+
+    let title_lbl = gtk::Label::new(Some(job_title));
+    title_lbl.add_css_class("title-3");
+    title_lbl.set_halign(gtk::Align::Start);
+    content.append(&title_lbl);
+
+    let enable_chk = gtk::CheckButton::with_label(
+        "Ignore files modified/created before a specific date",
+    );
+    enable_chk.set_active(false);
+    content.append(&enable_chk);
+
+    // Date basis selector (Modified vs Created)
+    let basis_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let basis_lbl = gtk::Label::new(Some("Compare using:"));
+    let basis_dropdown = gtk::DropDown::from_strings(&[
+        "Modified date",
+        "Created date (fallback: Modified)",
+    ]);
+    basis_dropdown.set_hexpand(true);
+    basis_box.append(&basis_lbl);
+    basis_box.append(&basis_dropdown);
+    basis_box.set_sensitive(false);
+    content.append(&basis_box);
+
+    // Native GTK4 Calendar picker
+    let calendar = gtk::Calendar::new();
+    calendar.set_sensitive(false);
+    content.append(&calendar);
+
+    let summary_lbl = gtk::Label::new(Some("All selected files will be included."));
+    summary_lbl.set_halign(gtk::Align::Start);
+    summary_lbl.set_wrap(true);
+    summary_lbl.add_css_class("dim-label");
+    content.append(&summary_lbl);
+
+    let update_summary = {
+        let enable_chk = enable_chk.clone();
+        let basis_dropdown = basis_dropdown.clone();
+        let calendar = calendar.clone();
+        let summary_lbl = summary_lbl.clone();
+        Rc::new(move || {
+            if !enable_chk.is_active() {
+                summary_lbl.set_text("All selected files will be included.");
+            } else {
+                let dt = calendar.date();
+                let date_str = format!(
+                    "{:04}-{:02}-{:02}",
+                    dt.year(),
+                    dt.month(),
+                    dt.day_of_month()
+                );
+                let kind = if basis_dropdown.selected() == 1 {
+                    "created/modified"
+                } else {
+                    "modified"
+                };
+                summary_lbl.set_text(&format!(
+                    "Files {kind} strictly before {date_str} will be ignored."
+                ));
+            }
+        })
+    };
+
+    {
+        let basis_box = basis_box.clone();
+        let calendar = calendar.clone();
+        let upd = Rc::clone(&update_summary);
+        enable_chk.connect_toggled(move |chk| {
+            let active = chk.is_active();
+            basis_box.set_sensitive(active);
+            calendar.set_sensitive(active);
+            upd();
+        });
+    }
+    {
+        let upd = Rc::clone(&update_summary);
+        calendar.connect_day_selected(move |_| {
+            upd();
+        });
+    }
+    {
+        let upd = Rc::clone(&update_summary);
+        basis_dropdown.connect_selected_notify(move |_| {
+            upd();
+        });
+    }
+
+    // Footer buttons
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    footer.set_margin_top(6);
+    let btn_cancel = gtk::Button::with_label("Cancel");
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    let btn_start = gtk::Button::with_label("Start Transfer");
+    btn_start.add_css_class("suggested-action");
+    footer.append(&btn_cancel);
+    footer.append(&spacer);
+    footer.append(&btn_start);
+    content.append(&footer);
+
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header);
+    toolbar_view.set_content(Some(&content));
+    dialog.set_content(Some(&toolbar_view));
+
+    {
+        let dialog = dialog.clone();
+        btn_cancel.connect_clicked(move |_| {
+            dialog.close();
+        });
+    }
+
+    {
+        let dialog = dialog.clone();
+        let enable_chk = enable_chk.clone();
+        let basis_dropdown = basis_dropdown.clone();
+        let calendar = calendar.clone();
+        let on_start = Rc::new(on_start);
+        btn_start.connect_clicked(move |_| {
+            let filter = if enable_chk.is_active() {
+                let dt = calendar.date();
+                let naive = chrono::NaiveDate::from_ymd_opt(
+                    dt.year(),
+                    dt.month() as u32,
+                    dt.day_of_month() as u32,
+                )
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|ndt| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc))
+                .unwrap_or_else(chrono::Utc::now);
+                let basis = if basis_dropdown.selected() == 1 {
+                    DateFilterBasis::CreatedOrModified
+                } else {
+                    DateFilterBasis::Modified
+                };
+                Some(DateFilter {
+                    cutoff_utc: naive,
+                    basis,
+                })
+            } else {
+                None
+            };
+            dialog.close();
+            on_start(filter);
         });
     }
 

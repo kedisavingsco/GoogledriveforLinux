@@ -1,6 +1,6 @@
 [package]
 name = "mintdrive"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Failsafe native Linux Mint (GTK4) Google Drive client with resumable transfers, integrity verification, and background sync"
 

@@ -124,6 +124,60 @@ impl Default for AppTheme {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DateFilterBasis {
+    /// Compare file's last-modified timestamp (mtime).
+    Modified,
+    /// Compare file's creation timestamp (btime), falling back to modified time if unavailable on Linux.
+    CreatedOrModified,
+}
+
+impl Default for DateFilterBasis {
+    fn default() -> Self {
+        Self::Modified
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DateFilter {
+    /// Files strictly older than `cutoff_utc` are ignored during upload/sync.
+    pub cutoff_utc: chrono::DateTime<chrono::Utc>,
+    pub basis: DateFilterBasis,
+}
+
+impl DateFilter {
+    /// Returns `true` if the local file meets the date cutoff (should be included),
+    /// or `false` if it is older than `cutoff_utc` and should be ignored.
+    pub fn includes_local_file(&self, path: &Path) -> bool {
+        let Ok(meta) = fs::metadata(path) else {
+            return true;
+        };
+        let sys_time = match self.basis {
+            DateFilterBasis::Modified => meta.modified().ok(),
+            DateFilterBasis::CreatedOrModified => meta.created().ok().or_else(|| meta.modified().ok()),
+        };
+        match sys_time {
+            Some(st) => {
+                let dt: chrono::DateTime<chrono::Utc> = st.into();
+                dt >= self.cutoff_utc
+            }
+            None => true,
+        }
+    }
+
+    /// Returns `true` if a remote file timestamp meets the date cutoff.
+    pub fn includes_remote_time(&self, remote_time: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+        match remote_time {
+            Some(dt) => dt >= self.cutoff_utc,
+            None => true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Keep running in the Cinnamon system tray when the window is closed.
@@ -146,6 +200,9 @@ pub struct AppConfig {
     /// Visual theme (System, Light, Dark, PowderSparklePink).
     #[serde(default)]
     pub theme: AppTheme,
+    /// Whether to show the optional date-filter dialog before uploading or syncing.
+    #[serde(default = "default_true")]
+    pub prompt_date_filter: bool,
 }
 
 impl Default for AppConfig {
@@ -161,6 +218,7 @@ impl Default for AppConfig {
             sync_profiles: Vec::new(),
             onboarding_completed: false,
             theme: AppTheme::System,
+            prompt_date_filter: true,
         }
     }
 }

@@ -12,7 +12,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::config::{ConflictPolicy, TransferMode};
+use crate::config::{ConflictPolicy, DateFilter, TransferMode};
 use crate::drive::{DriveBackend, DriveFile};
 use crate::integrity::{
     cleanup_part_file, compute_file_fingerprint, conflict_copy_path, part_file_path,
@@ -229,6 +229,60 @@ impl<B: DriveBackend> TransferEngine<B> {
         remote_parent_id: &str,
         remote_folder_name: &str,
     ) -> Result<JobSummary> {
+        self.upload_folder_recursive_filtered(local_dir, remote_parent_id, remote_folder_name, None)
+            .await
+    }
+
+    /// Recursively uploads multiple selected local folders (each with all its subfolders)
+    /// into `remote_parent_id`, optionally ignoring files older than `date_filter`.
+    pub async fn upload_multiple_folders_recursive(
+        &self,
+        local_dirs: &[PathBuf],
+        remote_parent_id: &str,
+        date_filter: Option<&DateFilter>,
+    ) -> Result<JobSummary> {
+        if !self.is_master_connected() {
+            bail!("Cannot start upload while disconnected. Enable the Connect switch first.");
+        }
+        let mut agg = JobSummary {
+            job_id: "multi-folder-upload".to_string(),
+            completed: 0,
+            skipped: 0,
+            failed: 0,
+            paused: 0,
+        };
+        for dir in local_dirs {
+            if self.should_halt() {
+                break;
+            }
+            if !dir.is_dir() {
+                continue;
+            }
+            let folder_name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Uploaded Folder");
+            let sum = self
+                .upload_folder_recursive_filtered(dir, remote_parent_id, folder_name, date_filter)
+                .await?;
+            agg.job_id = sum.job_id;
+            agg.completed += sum.completed;
+            agg.skipped += sum.skipped;
+            agg.failed += sum.failed;
+            agg.paused += sum.paused;
+        }
+        Ok(agg)
+    }
+
+    /// Recursively uploads a local folder and ALL of its subfolders, optionally ignoring files
+    /// whose modified/created timestamp is strictly before `date_filter.cutoff_utc`.
+    pub async fn upload_folder_recursive_filtered(
+        &self,
+        local_dir: &Path,
+        remote_parent_id: &str,
+        remote_folder_name: &str,
+        date_filter: Option<&DateFilter>,
+    ) -> Result<JobSummary> {
         if !self.is_master_connected() {
             bail!("Cannot start upload while disconnected. Enable the Connect switch first.");
         }
@@ -245,10 +299,13 @@ impl<B: DriveBackend> TransferEngine<B> {
         self.logger.info(
             "Upload",
             format!(
-                "Starting recursive folder upload: {} -> Drive folder '{}' ({})",
+                "Starting recursive folder upload: {} -> Drive folder '{}' ({}){}",
                 local_dir.display(),
                 remote_folder_name,
-                remote_parent_id
+                remote_parent_id,
+                date_filter
+                    .map(|df| format!(" [ignoring files before {}]", df.cutoff_utc.format("%Y-%m-%d")))
+                    .unwrap_or_default()
             ),
         );
 
@@ -262,6 +319,7 @@ impl<B: DriveBackend> TransferEngine<B> {
 
         let mut queued_items = Vec::new();
         let mut total_bytes = 0u64;
+        let mut filtered_out = 0u64;
 
         for entry in WalkDir::new(local_dir).into_iter().filter_map(|e| e.ok()) {
             let path = entry.path();
@@ -291,6 +349,20 @@ impl<B: DriveBackend> TransferEngine<B> {
                     .await?;
                 dir_id_map.insert(path.to_path_buf(), remote_sub.id);
             } else if entry.file_type().is_file() {
+                if let Some(df) = date_filter {
+                    if !df.includes_local_file(path) {
+                        filtered_out += 1;
+                        self.logger.transfer(
+                            "Filter",
+                            format!(
+                                "IGNORED '{}' — older than cutoff {}",
+                                rel_str,
+                                df.cutoff_utc.format("%Y-%m-%d")
+                            ),
+                        );
+                        continue;
+                    }
+                }
                 let parent_local = path.parent().unwrap_or(local_dir);
                 let parent_remote_id = dir_id_map
                     .get(parent_local)
@@ -331,7 +403,9 @@ impl<B: DriveBackend> TransferEngine<B> {
             0,
         )?;
 
-        self.execute_items(&job.id, queued_items, total_bytes).await
+        let mut summary = self.execute_items(&job.id, queued_items, total_bytes).await?;
+        summary.skipped += filtered_out;
+        Ok(summary)
     }
 
     /// Uploads a specific list of selected local files to a remote Drive folder.
@@ -340,6 +414,18 @@ impl<B: DriveBackend> TransferEngine<B> {
         local_files: &[PathBuf],
         remote_folder_id: &str,
         remote_folder_name: &str,
+    ) -> Result<JobSummary> {
+        self.upload_selected_files_filtered(local_files, remote_folder_id, remote_folder_name, None)
+            .await
+    }
+
+    /// Uploads a specific list of selected local files, optionally ignoring files older than `date_filter`.
+    pub async fn upload_selected_files_filtered(
+        &self,
+        local_files: &[PathBuf],
+        remote_folder_id: &str,
+        remote_folder_name: &str,
+        date_filter: Option<&DateFilter>,
     ) -> Result<JobSummary> {
         if !self.is_master_connected() {
             bail!("Cannot start upload while disconnected. Enable the Connect switch first.");
@@ -357,18 +443,36 @@ impl<B: DriveBackend> TransferEngine<B> {
         self.logger.info(
             "Upload",
             format!(
-                "Uploading {} selected file(s) -> Drive folder '{}'",
+                "Uploading {} selected file(s) -> Drive folder '{}'{}",
                 local_files.len(),
-                remote_folder_name
+                remote_folder_name,
+                date_filter
+                    .map(|df| format!(" [ignoring files before {}]", df.cutoff_utc.format("%Y-%m-%d")))
+                    .unwrap_or_default()
             ),
         );
 
         let mut queued_items = Vec::new();
         let mut total_bytes = 0u64;
+        let mut filtered_out = 0u64;
 
         for file_path in local_files {
             if !file_path.is_file() {
                 continue;
+            }
+            if let Some(df) = date_filter {
+                if !df.includes_local_file(file_path) {
+                    filtered_out += 1;
+                    self.logger.transfer(
+                        "Filter",
+                        format!(
+                            "IGNORED '{}' — older than cutoff {}",
+                            file_path.display(),
+                            df.cutoff_utc.format("%Y-%m-%d")
+                        ),
+                    );
+                    continue;
+                }
             }
             let size = fs::metadata(file_path)?.len();
             total_bytes += size;
@@ -408,7 +512,9 @@ impl<B: DriveBackend> TransferEngine<B> {
             0,
         )?;
 
-        self.execute_items(&job.id, queued_items, total_bytes).await
+        let mut summary = self.execute_items(&job.id, queued_items, total_bytes).await?;
+        summary.skipped += filtered_out;
+        Ok(summary)
     }
 
     /// Recursively downloads a remote Drive folder and ALL of its subfolders to a local directory.
@@ -582,6 +688,63 @@ impl<B: DriveBackend> TransferEngine<B> {
         self.execute_items(&job.id, queued_items, total_bytes).await
     }
 
+    /// Downloads a mixed selection of Drive files AND/OR multiple Drive folders (recursively with
+    /// all subfolders) into `local_dest_dir`.
+    pub async fn download_selected_items(
+        &self,
+        remote_items: &[DriveFile],
+        local_dest_dir: &Path,
+    ) -> Result<JobSummary> {
+        if !self.is_master_connected() {
+            bail!("Cannot start download while disconnected. Enable the Connect switch first.");
+        }
+        fs::create_dir_all(local_dest_dir)?;
+
+        let mut agg = JobSummary {
+            job_id: "selected-items".to_string(),
+            completed: 0,
+            skipped: 0,
+            failed: 0,
+            paused: 0,
+        };
+
+        let mut files = Vec::new();
+        let mut folders = Vec::new();
+        for item in remote_items {
+            if item.is_folder() {
+                folders.push(item.clone());
+            } else if !item.is_google_workspace_doc() {
+                files.push(item.clone());
+            }
+        }
+
+        if !files.is_empty() {
+            let sum = self.download_selected_files(&files, local_dest_dir).await?;
+            agg.job_id = sum.job_id;
+            agg.completed += sum.completed;
+            agg.skipped += sum.skipped;
+            agg.failed += sum.failed;
+            agg.paused += sum.paused;
+        }
+
+        for folder in folders {
+            if self.should_halt() {
+                break;
+            }
+            let folder_dest = local_dest_dir.join(&folder.name);
+            let sum = self
+                .download_folder_recursive(&folder.id, &folder.name, &folder_dest)
+                .await?;
+            agg.job_id = sum.job_id;
+            agg.completed += sum.completed;
+            agg.skipped += sum.skipped;
+            agg.failed += sum.failed;
+            agg.paused += sum.paused;
+        }
+
+        Ok(agg)
+    }
+
     /// Synchronizes a local folder and a remote Drive folder recursively according to `mode`
     /// (`SyncOneWayUp`, `SyncOneWayDown`, or `SyncBidirectional`).
     pub async fn sync_folders(
@@ -590,6 +753,20 @@ impl<B: DriveBackend> TransferEngine<B> {
         remote_folder_id: &str,
         remote_folder_name: &str,
         mode: TransferMode,
+    ) -> Result<JobSummary> {
+        self.sync_folders_filtered(local_dir, remote_folder_id, remote_folder_name, mode, None)
+            .await
+    }
+
+    /// Synchronizes a local folder and a remote Drive folder recursively, optionally ignoring
+    /// files older than `date_filter.cutoff_utc`.
+    pub async fn sync_folders_filtered(
+        &self,
+        local_dir: &Path,
+        remote_folder_id: &str,
+        remote_folder_name: &str,
+        mode: TransferMode,
+        date_filter: Option<&DateFilter>,
     ) -> Result<JobSummary> {
         if !self.is_master_connected() {
             bail!("Cannot run sync while disconnected. Enable the Connect switch first.");
@@ -609,6 +786,7 @@ impl<B: DriveBackend> TransferEngine<B> {
                 dir_id_map.insert(local_dir.to_path_buf(), remote_folder_id.to_string());
                 let mut items = Vec::new();
                 let mut total_bytes = 0u64;
+                let mut filtered_out = 0u64;
 
                 for entry in WalkDir::new(local_dir).into_iter().filter_map(|e| e.ok()) {
                     let path = entry.path();
@@ -630,6 +808,20 @@ impl<B: DriveBackend> TransferEngine<B> {
                         let sub = self.ensure_remote_folder(&parent_remote, name).await?;
                         dir_id_map.insert(path.to_path_buf(), sub.id);
                     } else if entry.file_type().is_file() {
+                        if let Some(df) = date_filter {
+                            if !df.includes_local_file(path) {
+                                filtered_out += 1;
+                                self.logger.transfer(
+                                    "Filter",
+                                    format!(
+                                        "IGNORED '{}' — older than cutoff {}",
+                                        rel_str,
+                                        df.cutoff_utc.format("%Y-%m-%d")
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
                         let parent_local = path.parent().unwrap_or(local_dir);
                         let parent_remote = dir_id_map
                             .get(parent_local)
@@ -667,14 +859,16 @@ impl<B: DriveBackend> TransferEngine<B> {
                     total_bytes,
                     0,
                 )?;
-                self.execute_items(&job.id, items, total_bytes).await
+                let mut sum = self.execute_items(&job.id, items, total_bytes).await?;
+                sum.skipped += filtered_out;
+                Ok(sum)
             }
             TransferMode::SyncOneWayDown | TransferMode::DownloadFolder => {
                 self.download_folder_recursive(remote_folder_id, remote_folder_name, local_dir)
                     .await
             }
             TransferMode::SyncBidirectional => {
-                self.sync_bidirectional(local_dir, remote_folder_id, remote_folder_name)
+                self.sync_bidirectional(local_dir, remote_folder_id, remote_folder_name, date_filter)
                     .await
             }
             _ => bail!("Unsupported sync mode: {:?}", mode),
@@ -686,6 +880,7 @@ impl<B: DriveBackend> TransferEngine<B> {
         local_dir: &Path,
         remote_folder_id: &str,
         remote_folder_name: &str,
+        date_filter: Option<&DateFilter>,
     ) -> Result<JobSummary> {
         let job = self.store.create_job(
             TransferMode::SyncBidirectional,
@@ -696,10 +891,13 @@ impl<B: DriveBackend> TransferEngine<B> {
         self.logger.info(
             "Sync",
             format!(
-                "Starting bidirectional sync: {} <-> Drive '{}' ({})",
+                "Starting bidirectional sync: {} <-> Drive '{}' ({}){}",
                 local_dir.display(),
                 remote_folder_name,
-                remote_folder_id
+                remote_folder_id,
+                date_filter
+                    .map(|df| format!(" [ignoring files before {}]", df.cutoff_utc.format("%Y-%m-%d")))
+                    .unwrap_or_default()
             ),
         );
 
@@ -726,6 +924,11 @@ impl<B: DriveBackend> TransferEngine<B> {
                     remote_folders.insert(rel.clone(), child.id.clone());
                     stack.push((child.id, rel));
                 } else if !child.is_google_workspace_doc() {
+                    if let Some(df) = date_filter {
+                        if !df.includes_remote_time(child.modified_time) {
+                            continue;
+                        }
+                    }
                     remote_files.insert(rel, (child, fid.clone()));
                 }
             }
@@ -733,6 +936,7 @@ impl<B: DriveBackend> TransferEngine<B> {
 
         // 2. Index local tree
         let mut local_files: HashMap<String, PathBuf> = HashMap::new();
+        let mut filtered_out = 0u64;
         for entry in WalkDir::new(local_dir).into_iter().filter_map(|e| e.ok()) {
             let path = entry.path();
             if path == local_dir {
@@ -744,9 +948,24 @@ impl<B: DriveBackend> TransferEngine<B> {
                 continue;
             }
             if entry.file_type().is_file() {
+                if let Some(df) = date_filter {
+                    if !df.includes_local_file(path) {
+                        filtered_out += 1;
+                        self.logger.transfer(
+                            "Filter",
+                            format!(
+                                "IGNORED '{}' — older than cutoff {}",
+                                rel_str,
+                                df.cutoff_utc.format("%Y-%m-%d")
+                            ),
+                        );
+                        continue;
+                    }
+                }
                 local_files.insert(rel_str, path.to_path_buf());
             }
         }
+        let _ = filtered_out;
 
         let mut queued = Vec::new();
         let mut total_bytes = 0u64;
