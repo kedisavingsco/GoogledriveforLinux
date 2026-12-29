@@ -1,5 +1,6 @@
 use adw::prelude::*;
 use gtk4 as gtk;
+use gtk4::gdk;
 use gtk4::glib;
 use libadwaita as adw;
 use std::cell::RefCell;
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::auth::AuthManager;
-use crate::config::{AppConfig, ConflictPolicy, SyncProfile, TransferMode};
+use crate::config::{AppConfig, AppTheme, ConflictPolicy, SyncProfile, TransferMode};
 use crate::drive::{DriveBackend, DriveFile, GoogleDriveClient};
 use crate::logging::{AppLogger, LogEntry, LogLevel};
 use crate::state::{ItemStatus, StateStore, TransferDirection};
@@ -136,6 +137,24 @@ fn build_ui(app: &adw::Application) {
     engine.set_master_connected(config.master_connected);
 
     let initial_connected = config.master_connected;
+    let initial_theme = match std::env::var("MINTDRIVE_THEME").ok().as_deref() {
+        Some("dark") => AppTheme::Dark,
+        Some("pink") => AppTheme::PowderSparklePink,
+        Some("light") => AppTheme::Light,
+        _ => config.theme,
+    };
+
+    // Register a single application-wide CssProvider for instant theme switching
+    let theme_provider = gtk::CssProvider::new();
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &theme_provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+    apply_theme(initial_theme, &theme_provider);
+
     let shared = Arc::new(SharedApp {
         rt,
         config: Arc::new(Mutex::new(config)),
@@ -441,6 +460,52 @@ fn build_ui(app: &adw::Application) {
     // =========================================================================
     let settings_page = adw::PreferencesPage::new();
 
+    // Appearance & Theme group
+    let appearance_group = adw::PreferencesGroup::builder()
+        .title("Appearance &amp; Theme")
+        .description("Switch themes instantly — no restart required.")
+        .build();
+
+    let theme_row = adw::ComboRow::builder()
+        .title("Application Theme")
+        .subtitle("Choose System Default, Light, Dark, or Powder Sparkle Pink")
+        .model(&gtk::StringList::new(&[
+            "System Default",
+            "Light",
+            "Dark",
+            "Powder Sparkle Pink ✨",
+        ]))
+        .build();
+    {
+        let idx = match initial_theme {
+            AppTheme::System => 0,
+            AppTheme::Light => 1,
+            AppTheme::Dark => 2,
+            AppTheme::PowderSparklePink => 3,
+        };
+        theme_row.set_selected(idx);
+        let shared = Arc::clone(&shared);
+        let theme_provider = theme_provider.clone();
+        theme_row.connect_selected_notify(move |row| {
+            let chosen = match row.selected() {
+                1 => AppTheme::Light,
+                2 => AppTheme::Dark,
+                3 => AppTheme::PowderSparklePink,
+                _ => AppTheme::System,
+            };
+            apply_theme(chosen, &theme_provider);
+            if let Ok(mut cfg) = shared.config.lock() {
+                cfg.theme = chosen;
+                let _ = cfg.save();
+            }
+            shared
+                .logger
+                .info("Settings", format!("Theme switched to {:?}", chosen));
+        });
+    }
+    appearance_group.add(&theme_row);
+    settings_page.add(&appearance_group);
+
     // Background & Behavior group
     let bg_group = adw::PreferencesGroup::builder()
         .title("Background &amp; Linux Mint Integration")
@@ -537,11 +602,11 @@ fn build_ui(app: &adw::Application) {
     oauth_group.add(&tutorial_row);
     settings_page.add(&oauth_group);
 
-    // Assemble tabs into ViewStack
+    // Assemble tabs into ViewStack (concise labels so they never ellipsize)
     view_stack.add_titled_with_icon(&transfers_page, Some("transfers"), "Transfers", "folder-download-symbolic");
-    view_stack.add_titled_with_icon(&browser_page, Some("browser"), "Drive Browser", "folder-remote-symbolic");
-    view_stack.add_titled_with_icon(&sync_page, Some("sync"), "Sync Profiles", "emblem-synchronizing-symbolic");
-    view_stack.add_titled_with_icon(&logs_page, Some("logs"), "Detailed Logs", "utilities-terminal-symbolic");
+    view_stack.add_titled_with_icon(&browser_page, Some("browser"), "Drive", "folder-remote-symbolic");
+    view_stack.add_titled_with_icon(&sync_page, Some("sync"), "Sync", "emblem-synchronizing-symbolic");
+    view_stack.add_titled_with_icon(&logs_page, Some("logs"), "Logs", "utilities-terminal-symbolic");
     view_stack.add_titled_with_icon(&settings_page, Some("settings"), "Settings", "emblem-system-symbolic");
 
     let toolbar_view = adw::ToolbarView::new();
@@ -1655,3 +1720,142 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
+
+/// Applies System, Light, Dark, or Powder Sparkle Pink theme live via Libadwaita StyleManager + GTK4 CSS.
+fn apply_theme(theme: AppTheme, provider: &gtk::CssProvider) {
+    let style_mgr = adw::StyleManager::default();
+    match theme {
+        AppTheme::System => {
+            style_mgr.set_color_scheme(adw::ColorScheme::Default);
+            provider.load_from_string("");
+        }
+        AppTheme::Light => {
+            style_mgr.set_color_scheme(adw::ColorScheme::ForceLight);
+            provider.load_from_string("");
+        }
+        AppTheme::Dark => {
+            style_mgr.set_color_scheme(adw::ColorScheme::ForceDark);
+            provider.load_from_string(DARK_THEME_CSS);
+        }
+        AppTheme::PowderSparklePink => {
+            style_mgr.set_color_scheme(adw::ColorScheme::ForceLight);
+            provider.load_from_string(POWDER_SPARKLE_PINK_CSS);
+        }
+    }
+}
+
+const DARK_THEME_CSS: &str = r#"
+@define-color window_bg_color #181a20;
+@define-color window_fg_color #e6eaf2;
+@define-color headerbar_bg_color #1e2129;
+@define-color headerbar_fg_color #eef2fa;
+@define-color card_bg_color #222630;
+@define-color card_fg_color #e6eaf2;
+@define-color view_bg_color #14161b;
+@define-color view_fg_color #e6eaf2;
+@define-color accent_bg_color #4f8cff;
+@define-color accent_color #78aaff;
+
+frame {
+    background-color: #222630;
+    border: 1px solid #323846;
+    border-radius: 12px;
+}
+
+textview, textview text {
+    background-color: #14161b;
+    color: #dbe4f3;
+}
+"#;
+
+const POWDER_SPARKLE_PINK_CSS: &str = r#"
+@define-color window_bg_color #fdeaf2;
+@define-color window_fg_color #421d31;
+@define-color headerbar_bg_color #f9d5e6;
+@define-color headerbar_fg_color #421d31;
+@define-color headerbar_border_color #f0b6d1;
+@define-color card_bg_color #fff7fb;
+@define-color card_fg_color #421d31;
+@define-color view_bg_color #fff9fc;
+@define-color view_fg_color #421d31;
+@define-color popover_bg_color #fff7fb;
+@define-color popover_fg_color #421d31;
+@define-color dialog_bg_color #fdeaf2;
+@define-color dialog_fg_color #421d31;
+@define-color accent_bg_color #e05297;
+@define-color accent_fg_color #ffffff;
+@define-color accent_color #c7387e;
+
+window {
+    background-image:
+        radial-gradient(circle at 12% 18%, rgba(255, 255, 255, 0.85) 0px, rgba(255, 255, 255, 0.0) 3px),
+        radial-gradient(circle at 28% 82%, rgba(255, 255, 255, 0.90) 0px, rgba(255, 255, 255, 0.0) 4px),
+        radial-gradient(circle at 72% 14%, rgba(255, 255, 255, 0.88) 0px, rgba(255, 255, 255, 0.0) 3px),
+        radial-gradient(circle at 86% 68%, rgba(255, 255, 255, 0.92) 0px, rgba(255, 255, 255, 0.0) 4px),
+        radial-gradient(circle at 52% 42%, rgba(255, 232, 245, 0.75) 0px, rgba(255, 232, 245, 0.0) 120px),
+        linear-gradient(150deg, #fff1f7 0%, #fce2ee 50%, #f8d0e4 100%);
+    color: #421d31;
+}
+
+headerbar {
+    background-image: linear-gradient(90deg, #fbdbe9 0%, #f7cbe0 50%, #fbdbe9 100%);
+    border-bottom: 1px solid #efb3cf;
+    box-shadow: 0 2px 8px rgba(224, 82, 151, 0.12);
+}
+
+button.suggested-action {
+    background-image: linear-gradient(135deg, #ee6aa9 0%, #dc478f 100%);
+    color: #ffffff;
+    border: 1px solid #d13d85;
+    box-shadow: 0 2px 10px rgba(224, 82, 151, 0.30);
+}
+
+button.suggested-action:hover {
+    background-image: linear-gradient(135deg, #f47cb6 0%, #e4559a 100%);
+}
+
+button {
+    background-color: #fff2f8;
+    color: #4a2037;
+    border: 1px solid #f1bed6;
+}
+
+button:hover {
+    background-color: #fce2ee;
+}
+
+switch:checked {
+    background-color: #e05297;
+    box-shadow: 0 0 8px rgba(224, 82, 151, 0.35);
+}
+
+frame {
+    background-color: #fff8fc;
+    border: 1px solid #f2bfd7;
+    border-radius: 14px;
+    box-shadow: 0 3px 12px rgba(224, 82, 151, 0.10);
+}
+
+list.boxed-list {
+    background-color: #fff8fc;
+    border: 1px solid #f2bfd7;
+    border-radius: 14px;
+    box-shadow: 0 3px 12px rgba(224, 82, 151, 0.09);
+}
+
+progressbar trough {
+    background-color: #f8d8e7;
+    border-radius: 999px;
+}
+
+progressbar progress {
+    background-image: linear-gradient(90deg, #f38bc0 0%, #e05297 60%, #f59ac8 100%);
+    border-radius: 999px;
+}
+
+textview, textview text {
+    background-color: #fff9fc;
+    color: #4a2037;
+}
+"#;
+

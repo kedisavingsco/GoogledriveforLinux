@@ -110,6 +110,20 @@ impl SyncProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppTheme {
+    System,
+    Light,
+    Dark,
+    PowderSparklePink,
+}
+
+impl Default for AppTheme {
+    fn default() -> Self {
+        Self::System
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Keep running in the Cinnamon system tray when the window is closed.
@@ -129,6 +143,9 @@ pub struct AppConfig {
     /// Whether the user has completed or dismissed the first-open Google OAuth setup tutorial.
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// Visual theme (System, Light, Dark, PowderSparklePink).
+    #[serde(default)]
+    pub theme: AppTheme,
 }
 
 impl Default for AppConfig {
@@ -143,6 +160,7 @@ impl Default for AppConfig {
             conflict_policy: ConflictPolicy::OverwriteIfHashDiffers,
             sync_profiles: Vec::new(),
             onboarding_completed: false,
+            theme: AppTheme::System,
         }
     }
 }
